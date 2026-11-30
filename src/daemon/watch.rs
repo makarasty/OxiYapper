@@ -504,6 +504,30 @@ device = \"Mic S\"
         assert!(config_for(&rx, "Mic S"), "edit after re-arm lost");
     }
 
+    // Explorer's "delete" moves the folder to the Recycle Bin: its handle follows it and reports
+    // nothing, so the parent says it went.
+    #[test]
+    fn watch_survives_the_directory_being_moved_away_and_replaced() {
+        let l = layout("moved");
+        let (tx, rx) = mpsc::channel();
+        let (_seen, notify) = notices();
+        let _w = start(&l, Duration::from_millis(50), tx, notify).unwrap();
+        // A folder name the scratch guard removes when the test ends.
+        let away = scratch_dir(&format!("oxi-watch-away-{}", std::process::id()));
+        fs::remove_dir(&away).unwrap();
+        fs::rename(&l.config_dir, &away).unwrap();
+        thread::sleep(Duration::from_millis(250));
+        fs::create_dir_all(&l.config_dir).unwrap();
+        write_atomic(&l.config_file(), b"[audio]\ndevice = \"Mic M\"\n").unwrap();
+        assert!(config_for(&rx, "Mic M"), "no config from the new folder");
+        // The reload after a lost watch is of everything: the assets message follows, no second config.
+        while let Some(msg) = next(&rx, 300) {
+            assert!(!matches!(msg, Inbox::Config { .. }), "exactly one reload");
+        }
+        write_atomic(&l.config_file(), b"[audio]\ndevice = \"Mic N\"\n").unwrap();
+        assert!(config_for(&rx, "Mic N"), "edit after re-arm lost");
+    }
+
     /// An editor holding the file without sharing (Windows) fails the read for a moment.
     #[cfg(windows)]
     #[test]
