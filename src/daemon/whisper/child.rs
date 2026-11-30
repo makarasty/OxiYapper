@@ -39,9 +39,9 @@ pub(super) fn start_worker() -> io::Result<Child> {
     start(false)
 }
 
-/// The last non-empty list a child answered; `None` until one did, and again after a scan that
-/// found no GPU. An empty list is never kept: a machine that got its GPU (an eGPU, a driver
-/// update) is offered it at the next call.
+/// The last list a child answered, an empty one too; `None` until one did. A machine that got its
+/// GPU (an eGPU, a driver update) is offered it after the refresh at the next settings window: a
+/// PC with no GPU must not start the Vulkan loader on every Model or Test page open.
 static DEVICES: Mutex<Option<Vec<Device>>> = Mutex::new(None);
 /// A background refresh is under way.
 static REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -74,8 +74,8 @@ pub(super) fn forget_devices() {
     *DEVICES.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// `cache`'s list, or what `scan` finds when there is none; only a non-empty find is kept, and a
-/// scan that fails answers no GPUs.
+/// `cache`'s list, or what `scan` finds when there is none; a find is kept, empty or not, and a
+/// scan that fails answers no GPUs and keeps nothing.
 fn cached(
     cache: &Mutex<Option<Vec<Device>>>,
     scan: impl FnOnce() -> Result<Vec<Device>, String>,
@@ -86,9 +86,7 @@ fn cached(
     }
     match scan() {
         Ok(found) => {
-            if !found.is_empty() {
-                *held = Some(found.clone());
-            }
+            *held = Some(found.clone());
             found
         }
         Err(e) => {
@@ -98,13 +96,12 @@ fn cached(
     }
 }
 
-/// A scan's answer for `cache`: a list replaces what was kept, no GPU clears it, a failed run
+/// A scan's answer for `cache`: a list (an empty one too) replaces what was kept, a failed run
 /// leaves it.
 fn refresh(cache: &Mutex<Option<Vec<Device>>>, found: Result<Vec<Device>, String>) {
     match found {
         Ok(list) => {
-            *cache.lock().unwrap_or_else(PoisonError::into_inner) =
-                (!list.is_empty()).then_some(list);
+            *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(list);
         }
         Err(e) => tracing::warn!("cannot list the GPUs: {e}"),
     }
@@ -161,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_empty_scan_is_never_kept() {
+    fn a_failed_scan_is_not_kept_and_an_empty_one_is() {
         let cache = Mutex::new(None);
         let scans = std::cell::Cell::new(0);
         let ask = |found: Result<Vec<Device>, String>| {
@@ -172,11 +169,18 @@ mod tests {
         };
         assert_eq!(ask(Err("child died".into())), Vec::<Device>::new());
         assert_eq!(ask(Ok(Vec::new())), Vec::<Device>::new());
-        assert_eq!(scans.get(), 2, "neither is kept: the next call asks again");
-        // A machine that gets a GPU later is offered it.
-        assert_eq!(ask(Ok(vec![gpu("late")])), [gpu("late")]);
+        assert_eq!(
+            scans.get(),
+            2,
+            "a failed run is not kept: the next call asks again"
+        );
+        // No GPU is an answer: more page opens start no Vulkan child.
+        assert_eq!(ask(Ok(vec![gpu("late")])), Vec::<Device>::new());
+        assert_eq!(scans.get(), 2);
+        // A machine that gets a GPU later is offered it after the session refresh.
+        refresh(&cache, Ok(vec![gpu("late")]));
         assert_eq!(ask(Ok(Vec::new())), [gpu("late")]);
-        assert_eq!(scans.get(), 3);
+        assert_eq!(scans.get(), 2);
     }
 
     #[test]
@@ -196,11 +200,7 @@ mod tests {
             "a failed run keeps the list"
         );
         refresh(&cache, Ok(Vec::new()));
-        assert_eq!(
-            kept(),
-            None,
-            "no GPU left: nothing kept, the next call scans"
-        );
+        assert_eq!(kept(), Some(Vec::new()), "no GPU left is kept as such");
     }
 
     #[test]
