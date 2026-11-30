@@ -289,7 +289,25 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         }
     }
 
+    /// One command. The machine counts a model loaded until it is told otherwise, so a command that
+    /// leaves no dictation model in memory (a Config that changes flash attention, a test of another
+    /// model, an engine that died or was killed) ends with `Event::ModelDropped`, whatever path
+    /// emptied the place: the next key-down then preloads instead of the job loading after the
+    /// key-up. An explicit Unload, a test model's idle end and a delete are the machine's own and say
+    /// nothing (a delete tells `ModelFailed`).
     fn handle(&mut self, cmd: WhisperCmd) {
+        let ordered = matches!(
+            cmd,
+            WhisperCmd::Unload | WhisperCmd::TestDone | WhisperCmd::DeleteModel { .. }
+        );
+        let held = self.holds_dictation_model();
+        self.run_cmd(cmd);
+        if held && !ordered && !self.holds_dictation_model() {
+            let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
+        }
+    }
+
+    fn run_cmd(&mut self, cmd: WhisperCmd) {
         match cmd {
             WhisperCmd::UseModel(id) => {
                 self.adopt_test_model();
@@ -457,19 +475,9 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         result
     }
 
-    /// The loaded model went without the machine's order (a test or word-times run of another model
-    /// took its place, its process died): the machine counts it loaded, so a key-down would skip
-    /// the preload and the load would come after the key-up.
-    fn tell_dropped(&self) {
-        let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
-    }
-
-    /// After a test or word-times run: `held` says a dictation model was in memory before it; if
-    /// that place now holds nothing, or only the test's model, the machine is told.
-    fn tell_if_displaced(&self, held: bool) {
-        if held && (self.loaded.is_none() || self.test_loaded) {
-            self.tell_dropped();
-        }
+    /// A dictation model (not a test's) is in memory: what the machine counts as loaded.
+    fn holds_dictation_model(&self) -> bool {
+        self.loaded.is_some() && !self.test_loaded
     }
 
     fn unload(&mut self) {
@@ -553,7 +561,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         // The existing load and retry paths run on the set's model, then the config comes back.
         // A GPU failure of another model says nothing about the configured one: no CPU pin.
-        let held = self.loaded.is_some() && !self.test_loaded;
         let (active, pin) = (self.cfg.model.clone(), self.cpu_reason.clone());
         self.cfg.model.id.clone_from(&set.model);
         self.cfg.model.language = language;
@@ -570,7 +577,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             self.cpu_reason = pin;
         }
         self.cfg.model = active;
-        self.tell_if_displaced(held);
         outcome
     }
 
@@ -620,7 +626,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// The word-times run of History record `record` (`clip` is its audio): the times go into the
     /// record, and the window gets the words with them, or why it gets none.
     fn words_run(&mut self, run: u32, record: &HistoryId, clip: &[f32], reply: &Pushes) {
-        let held = self.loaded.is_some() && !self.test_loaded;
         // As a test run: a model loaded for it is a test's, dropped after the idle limit (arch-plan
         // 8.3); a model a dictation or a test left loaded keeps what it was.
         if self.loaded_for != Some(self.identity()) {
@@ -638,7 +643,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             self.word_times(clip)
         };
         self.tap = Tap::None;
-        self.tell_if_displaced(held);
         self.last_test = Instant::now();
         let unavailable = |why| WordsResult::Unavailable { why };
         let result = match ran {
@@ -940,7 +944,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 // A worker killed for ignoring the cancel is not kept for the next job.
                 if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
                     self.loaded = None;
-                    self.tell_dropped();
                 }
                 return Ok(None);
             }
@@ -955,7 +958,6 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 self.loaded = None;
                 if respawned {
                     tracing::warn!("transcription failed, the worker died again: {e:#}");
-                    self.tell_dropped();
                     return Ok(None);
                 }
                 respawned = true;

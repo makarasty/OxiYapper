@@ -396,7 +396,13 @@ fn an_apps_model_that_fails_to_load_falls_back_to_the_configured_one() {
     let dictate = |w: &mut TestWorker| {
         w.handle(WhisperCmd::UseModel("tiny".into()));
         w.handle(WhisperCmd::Preload);
-        assert_eq!(event(&rx), Event::ModelLoaded);
+        // A rule model that fails to load leaves nothing in memory: the machine is told, then the
+        // preload brings the configured one back.
+        let mut first = event(&rx);
+        if first == Event::ModelDropped {
+            first = event(&rx);
+        }
+        assert_eq!(first, Event::ModelLoaded);
         let profile = Box::new(profile_for(w, "tiny"));
         w.handle(WhisperCmd::Transcribe {
             job: JobId(2),
@@ -1185,8 +1191,8 @@ fn an_engine_killed_for_ignoring_a_cancel_is_not_kept() {
         samples: vec![0.0; 16],
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
     });
-    assert_eq!(event(&rx), Event::ModelDropped, "the machine is told");
     assert_eq!(text(&rx), None);
+    assert_eq!(event(&rx), Event::ModelDropped, "the machine is told");
     assert!(w.loaded.is_none(), "the hung engine is dropped");
     assert!(w.cpu_reason.is_none(), "a cancel is no GPU failure");
     job(&mut w);
@@ -1905,8 +1911,8 @@ fn an_engine_that_dies_twice_ends_the_job_without_a_cpu_pin() {
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
     job(&mut w);
-    assert_eq!(event(&rx), Event::ModelDropped);
     assert_eq!(text(&rx), None);
+    assert_eq!(event(&rx), Event::ModelDropped);
     assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Auto]);
     assert!(w.cpu_reason.is_none(), "no CPU pin");
     assert!(w.loaded.is_none());
@@ -1936,4 +1942,44 @@ fn a_test_that_displaces_the_dictation_model_tells_the_machine() {
     assert!(matches!(outcome(&replies), TestOutcome::Failed { .. }));
     assert!(w.loaded.is_none());
     assert_eq!(event(&rx), Event::ModelDropped);
+}
+
+/// A Config change that makes the loaded model stale (flash attention is a load parameter) empties
+/// the worker without an Unload: the machine is told, and its next key-down preloads.
+#[test]
+fn a_config_change_that_drops_the_model_makes_the_next_key_down_preload() {
+    use oxi_core::config::Auto;
+    use oxi_core::machine::{Effect, State, step};
+    let (r, s) = (rig("cfgdrop"), Script::new());
+    let (mut w, rx) = worker(&s, &r);
+    let cfg = r.cfg(DeviceChoice::Auto);
+    let mut machine_cfg = MachineConfig::from(&*cfg);
+    machine_cfg.esc_cancels = true;
+    let mut machine = State::new(machine_cfg);
+    w.handle(WhisperCmd::Config(cfg.clone()));
+    // The key-down preload and its answer put the machine in Loaded.
+    let down = step(&mut machine, Event::ChordDown, Millis(0));
+    assert!(down.contains(&Effect::Preload));
+    step(&mut machine, Event::Esc, Millis(100));
+    w.handle(WhisperCmd::Preload);
+    step(&mut machine, event(&rx), Millis(200));
+    let later = step(&mut machine, Event::ChordDown, Millis(2000));
+    assert!(
+        !later.contains(&Effect::Preload),
+        "loaded: nothing to preload"
+    );
+    step(&mut machine, Event::Esc, Millis(2100));
+    // Flash attention off on a GPU that has it on by default: the worker drops the model.
+    let mut changed = cfg;
+    changed.model.advanced.flash_attn = Auto::Set(false);
+    w.handle(WhisperCmd::Config(changed));
+    assert!(w.loaded.is_none());
+    step(&mut machine, event(&rx), Millis(3000));
+    let again = step(&mut machine, Event::ChordDown, Millis(4000));
+    assert!(again.contains(&Effect::Preload), "{again:?}");
+    // An explicit Unload says nothing: the machine ordered it.
+    w.handle(WhisperCmd::Preload);
+    let _ = event(&rx);
+    w.handle(WhisperCmd::Unload);
+    assert_eq!(next(&rx).map(|_| ()), None);
 }
