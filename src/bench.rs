@@ -13,7 +13,8 @@
 //!
 //! Consensus score (R6.1): `--history --models <a>,<b>,<c> --consensus` runs each model over the same
 //! records (loaded once, unloaded before the next) and scores it against the ROVER consensus of the
-//! other models (of all of them when fewer than 3 others): word errors, errors on sure words only,
+//! other models (of all of them when fewer than 3 others): word errors on words with a strict
+//! majority (the rest are counted as unsure, scored for nobody),
 //! Latin-word errors, times. `--bands 2-5:17,5-15:17` takes the newest records of each length band
 //! (seconds, upper end excluded). With `--no-text` only numbers are printed.
 //!
@@ -162,6 +163,15 @@ fn parse_args(args: &[String]) -> Result<Args> {
             _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
             _ => bail!("unexpected argument {arg:?}\n{USAGE}"),
         }
+    }
+    if !models.is_empty() && !consensus {
+        bail!("--models needs --consensus\n{USAGE}");
+    }
+    if consensus && (!history || models.len() < 2) {
+        bail!("--consensus needs --history and --models with at least two models\n{USAGE}");
+    }
+    if !bands.is_empty() && !history {
+        bail!("--bands needs --history\n{USAGE}");
     }
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
@@ -391,6 +401,20 @@ fn shown(outcome: &Outcome, no_text: bool) -> String {
     }
 }
 
+/// One record through `engine` under `ctx`: milliseconds and what whisper made of it.
+fn run_transcript(
+    engine: &mut Engine,
+    ctx: AudioCtx,
+    clip: &[f32],
+    args: &Args,
+    assets: &TextAssets,
+) -> Result<(u128, oxi_whisper::Transcript)> {
+    engine.set_bench_fit_ctx(ctx == AudioCtx::Fit);
+    let started = Instant::now();
+    let transcript = engine.transcribe(clip, args.lang, &assets.prompt)?;
+    Ok((started.elapsed().as_millis(), transcript))
+}
+
 /// One record through `engine` under `ctx`: milliseconds and the text after the text pipeline.
 fn run_ctx(
     engine: &mut Engine,
@@ -399,10 +423,7 @@ fn run_ctx(
     args: &Args,
     assets: &TextAssets,
 ) -> Result<(u128, String)> {
-    engine.set_bench_fit_ctx(ctx == AudioCtx::Fit);
-    let started = Instant::now();
-    let transcript = engine.transcribe(clip, args.lang, &assets.prompt)?;
-    let ms = started.elapsed().as_millis();
+    let (ms, transcript) = run_transcript(engine, ctx, clip, args, assets)?;
     let text = match pipeline::finish(&transcript, assets, false) {
         Outcome::Text(t) => t,
         Outcome::NothingHeard => String::new(),
@@ -478,29 +499,44 @@ fn run_history(args: &Args, engine: &mut Engine, assets: &TextAssets) -> Result<
 /// record and the milliseconds each took.
 struct Runs {
     names: Vec<String>,
-    words: Vec<Vec<Vec<String>>>,
+    words: Vec<Vec<Vec<Heard>>>,
     times: Vec<Vec<u128>>,
 }
 
+/// The words the text pipeline left of `transcript`, normalised, each with the lowest token
+/// probability whisper gave it (`None` for a word the pipeline made, such as a replacement).
+fn heard_words(transcript: &oxi_whisper::Transcript, assets: &TextAssets) -> Vec<Heard> {
+    let Outcome::Text(text) = pipeline::finish(transcript, assets, false) else {
+        return Vec::new();
+    };
+    let pool: Vec<(String, f32)> = transcript
+        .segments
+        .iter()
+        .flat_map(|s| &s.words)
+        .flat_map(|w| tuning::words(&w.text).into_iter().map(|t| (t, w.p)))
+        .collect();
+    let mut at = 0;
+    tuning::words(&text)
+        .into_iter()
+        .map(|word| {
+            let hit = pool[at..].iter().position(|(t, _)| *t == word);
+            let p = hit.map(|k| pool[at + k].1);
+            at += hit.map_or(0, |k| k + 1);
+            Heard { word, p }
+        })
+        .collect()
+}
+
 /// The reference of record `rec` for model `m`: the consensus of the other models when at least
-/// [`MIN_OTHERS`] remain, else of all of them.
+/// [`MIN_OTHERS`] remain, else of all of them. The models join the alignment in the order of
+/// their names, not of `--models`, so the order on the command line changes no score.
 fn reference_for(runs: &Runs, m: usize, rec: usize) -> Vec<Agreed> {
     let leave_out = runs.names.len() > MIN_OTHERS;
-    let seqs: Vec<Vec<Heard>> = runs
-        .words
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| !leave_out || *k != m)
-        .map(|(_, w)| {
-            w[rec]
-                .iter()
-                .map(|word| Heard {
-                    word: word.clone(),
-                    p: None,
-                })
-                .collect()
-        })
+    let mut order: Vec<usize> = (0..runs.names.len())
+        .filter(|&k| !leave_out || k != m)
         .collect();
+    order.sort_by(|&a, &b| runs.names[a].cmp(&runs.names[b]));
+    let seqs: Vec<Vec<Heard>> = order.iter().map(|&k| runs.words[k][rec].clone()).collect();
     rover::consensus(&seqs)
 }
 
@@ -524,35 +560,37 @@ fn consensus_table(runs: &Runs) -> Vec<String> {
         )
     }];
     out.push(
-        "model\trecords\tref words\tunsure\tWER %\tsub/ins/del\tsure WER %\tsure words\t\
+        "reference words without a strict majority of the models are unsure: scored apart, never in WER"
+            .to_owned(),
+    );
+    out.push(
+        "model\trecords\tscored words\tunsure words\tWER %\tsub/ins/del\t\
          Latin errors\tLatin words\tp50 ms\tp95 ms"
             .to_owned(),
     );
     for (m, name) in runs.names.iter().enumerate() {
-        let (mut total, mut sure) = (rover::Scored::default(), 0);
-        let (mut ref_words, mut unsure) = (0, 0);
+        let mut total = rover::Scored::default();
         for (rec, hyp) in runs.words[m].iter().enumerate() {
-            let reference = reference_for(runs, m, rec);
-            ref_words += reference.len();
-            unsure += reference.iter().filter(|a| !a.sure()).count();
-            let s = rover::score(&reference, hyp);
-            total.all.add(&s.all);
-            total.sure.add(&s.sure);
-            sure += s.sure.words;
+            let hyp: Vec<String> = hyp.iter().map(|h| h.word.clone()).collect();
+            let s = rover::score(&reference_for(runs, m, rec), &hyp);
+            total.main.add(&s.main);
+            total.unsure.add(&s.unsure);
         }
         let mut times = runs.times[m].clone();
         times.sort_unstable();
+        let all = total.main.words + total.unsure.words;
         out.push(format!(
-            "{name}\t{}\t{ref_words}\t{unsure} ({:.1} %)\t{:.2}\t{}/{}/{}\t{:.2}\t{sure}\t{}\t{}\t{}\t{}",
+            "{name}\t{}\t{}\t{} ({:.1} %)\t{:.2}\t{}/{}/{}\t{}\t{}\t{}\t{}",
             runs.words[m].len(),
-            100.0 * unsure as f64 / ref_words.max(1) as f64,
-            100.0 * total.all.rate(),
-            total.all.sub,
-            total.all.ins,
-            total.all.del,
-            100.0 * total.sure.rate(),
-            total.all.latin_errors,
-            total.all.latin_words,
+            total.main.words,
+            total.unsure.words,
+            100.0 * total.unsure.words as f64 / all.max(1) as f64,
+            100.0 * total.main.rate(),
+            total.main.sub,
+            total.main.ins,
+            total.main.del,
+            total.main.latin_errors,
+            total.main.latin_words,
             percentile(&times, 50),
             percentile(&times, 95),
         ));
@@ -605,12 +643,12 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
         );
         print_vram(args, "after load");
         // The first run pays one-off costs (kernels, buffers); keep it out of the timings.
-        run_ctx(&mut engine, AudioCtx::Full, &clips[0], args, assets)?;
+        run_transcript(&mut engine, AudioCtx::Full, &clips[0], args, assets)?;
         let (mut words, mut times) = (Vec::new(), Vec::new());
         for clip in &clips {
-            let (ms, text) = run_ctx(&mut engine, AudioCtx::Full, clip, args, assets)?;
+            let (ms, transcript) = run_transcript(&mut engine, AudioCtx::Full, clip, args, assets)?;
             times.push(ms);
-            words.push(tuning::words(&text));
+            words.push(heard_words(&transcript, assets));
         }
         print_vram(args, "after run");
         drop(engine);
@@ -626,13 +664,15 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
     if !args.no_text {
         for rec in 0..clips.len() {
             let text: Vec<String> = rover::consensus(
-                &(0..runs.names.len())
-                    .map(|m| rover::heard(&runs.words[m][rec].join(" ")))
+                &runs
+                    .words
+                    .iter()
+                    .map(|w| w[rec].clone())
                     .collect::<Vec<_>>(),
             )
             .iter()
             .map(|a| {
-                if a.sure() {
+                if a.majority() {
                     a.word.clone()
                 } else {
                     format!("[{}]", a.word)
@@ -1165,15 +1205,67 @@ mod tests {
         }
     }
 
-    fn runs(sets: &[&[&str]]) -> Runs {
+    #[test]
+    fn consensus_flags_need_each_other() {
+        let ok = ["d", "--history", "--consensus", "--models", "a,b"];
+        assert!(parse_args(&strs(&ok)).is_ok());
+        for bad in [
+            // Not a History folder: must say so, not "no .wav files".
+            &["d", "--consensus", "--models", "a,b"][..],
+            &["d", "--history", "--models", "a,b"],
+            &["d", "--history", "--consensus"],
+            &["d", "--history", "--consensus", "--models", "a"],
+            &["d", "--model", "m", "--bands", "2-5:1"],
+        ] {
+            assert!(parse_args(&strs(bad)).is_err(), "{bad:?}");
+        }
+        let e = parse_args(&strs(&["d", "--consensus", "--models", "a,b"])).unwrap_err();
+        assert!(e.to_string().contains("--consensus needs --history"), "{e}");
+        assert!(
+            parse_args(&strs(&[
+                "d",
+                "--model",
+                "m",
+                "--history",
+                "--bands",
+                "2-5:1"
+            ]))
+            .is_ok()
+        );
+    }
+
+    fn runs_named(sets: &[(&str, &[&str])]) -> Runs {
         Runs {
-            names: (0..sets.len()).map(|i| format!("m{i}")).collect(),
+            names: sets.iter().map(|(n, _)| (*n).to_owned()).collect(),
             words: sets
                 .iter()
-                .map(|s| vec![s.iter().map(|w| (*w).to_owned()).collect()])
+                .map(|(_, s)| {
+                    vec![
+                        s.iter()
+                            .map(|w| Heard {
+                                word: (*w).to_owned(),
+                                p: None,
+                            })
+                            .collect(),
+                    ]
+                })
                 .collect(),
             times: vec![vec![10, 20]; sets.len()],
         }
+    }
+
+    fn runs(sets: &[&[&str]]) -> Runs {
+        let named: Vec<(String, &[&str])> = sets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("m{i}"), *s))
+            .collect();
+        runs_named(
+            &named
+                .iter()
+                .map(|(n, s)| (n.as_str(), *s))
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -1182,14 +1274,54 @@ mod tests {
         // Three models: the reference is all three, so the odd one is outvoted but not alone.
         let t = consensus_table(&runs(&[same, same, &["a", "b", "podman"]]));
         assert!(t[0].contains("all 3 models"), "{}", t[0]);
-        assert!(t[2].contains("\t0.00\t0/0/0\t"), "{}", t[2]);
-        assert!(t[4].contains("\t33.33\t1/0/0\t"), "{}", t[4]);
+        assert!(t[3].contains("\t0.00\t0/0/0\t"), "{}", t[3]);
+        assert!(t[5].contains("\t33.33\t1/0/0\t"), "{}", t[5]);
         // Four models: each is scored against the other three.
         let t = consensus_table(&runs(&[same, same, same, &["a", "b", "podman"]]));
         assert!(t[0].contains("other 3 models"), "{}", t[0]);
-        assert!(t[2].contains("\t0.00\t0/0/0\t"), "{}", t[2]);
-        assert!(t[5].contains("\t33.33\t1/0/0\t"), "{}", t[5]);
-        assert!(t[5].contains("\t1\t3\t"), "Latin errors 1 of 3: {}", t[5]);
+        assert!(t[3].contains("\t0.00\t0/0/0\t"), "{}", t[3]);
+        assert!(t[6].contains("\t33.33\t1/0/0\t"), "{}", t[6]);
+        assert!(t[6].contains("\t1\t3\t"), "Latin errors 1 of 3: {}", t[6]);
+    }
+
+    /// A row of the table without the model name, by name.
+    fn row<'a>(table: &'a [String], name: &str) -> &'a str {
+        let line = table[2..]
+            .iter()
+            .find(|l| l.starts_with(&format!("{name}\t")))
+            .unwrap();
+        &line[name.len()..]
+    }
+
+    #[test]
+    fn the_order_of_the_models_changes_no_score() {
+        // Slot 2 is a three-way split, slot 3 a 2-1 vote: no model may win either by its place.
+        let (a, b, c): (&[&str], &[&str], &[&str]) = (
+            &["x", "one", "p", "docker"],
+            &["x", "two", "p", "docker"],
+            &["x", "three", "q", "podman"],
+        );
+        let fwd = consensus_table(&runs_named(&[("a", a), ("b", b), ("c", c)]));
+        for order in [
+            [("c", c), ("b", b), ("a", a)],
+            [("b", b), ("c", c), ("a", a)],
+        ] {
+            let swapped = consensus_table(&runs_named(&order));
+            for name in ["a", "b", "c"] {
+                assert_eq!(row(&fwd, name), row(&swapped, name), "{name} {order:?}");
+            }
+        }
+        // The three-way split is unsure for everyone and costs nobody a word error there.
+        assert!(
+            row(&fwd, "a").contains("\t1 (25.0 %)\t0.00\t0/0/0\t"),
+            "{}",
+            row(&fwd, "a")
+        );
+        assert!(
+            row(&fwd, "c").contains("\t1 (25.0 %)\t66.67\t2/0/0\t"),
+            "{}",
+            row(&fwd, "c")
+        );
     }
 
     #[test]

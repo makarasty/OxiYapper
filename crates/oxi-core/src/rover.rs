@@ -1,8 +1,10 @@
 //! ROVER: the reference text of a recording is what several engines agree on word by word.
 //!
 //! The word sequences are aligned one after the other into slots (edit distance against the words
-//! a slot already holds); each slot then votes. A word is sure when every engine gave it, unsure
-//! otherwise. Known limit: an error all engines share is not seen.
+//! a slot already holds); each slot then votes. A word with a strict majority of the engines is the
+//! reference; a slot without one is unsure (its word is chosen by confidence, else by engine order,
+//! so it must not be scored with the rest: no engine may win it by its place in the list). Known
+//! limit: an error all engines share is not seen.
 
 use crate::tuning::words;
 
@@ -31,9 +33,9 @@ pub struct Agreed {
 }
 
 impl Agreed {
-    /// Every engine gave this word.
-    pub fn sure(&self) -> bool {
-        self.agree == self.of
+    /// More than half of the engines gave this word; a word without that is unsure.
+    pub fn majority(&self) -> bool {
+        self.agree * 2 > self.of
     }
 }
 
@@ -211,11 +213,12 @@ impl Wer {
     }
 }
 
-/// The same errors counted twice: over every reference word, and over the sure ones only.
+/// The errors counted apart: against the reference words with a strict majority, and against the
+/// unsure ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Scored {
-    pub all: Wer,
-    pub sure: Wer,
+    pub main: Wer,
+    pub unsure: Wer,
 }
 
 fn latin(word: &str) -> bool {
@@ -223,7 +226,7 @@ fn latin(word: &str) -> bool {
 }
 
 /// Scores `hyp` (normalised words) against the consensus. An insertion counts against the
-/// reference word after it (the last one at the end); with an empty reference, in `all` only.
+/// reference word after it (the last one at the end); with an empty reference, in `main`.
 pub fn score(reference: &[Agreed], hyp: &[String]) -> Scored {
     let (n, m) = (reference.len(), hyp.len());
     let differs = |i: usize, j: usize| reference[i].word != hyp[j];
@@ -239,18 +242,24 @@ pub fn score(reference: &[Agreed], hyp: &[String]) -> Scored {
     }
     let mut out = Scored::default();
     for r in reference {
-        for w in std::iter::once(&mut out.all).chain(r.sure().then_some(&mut out.sure)) {
-            w.words += 1;
-            w.latin_words += usize::from(latin(&r.word));
-        }
+        let w = if r.majority() {
+            &mut out.main
+        } else {
+            &mut out.unsure
+        };
+        w.words += 1;
+        w.latin_words += usize::from(latin(&r.word));
     }
     // One error counted against reference word `owner`; `kind` bumps its counter.
     let mut count = |owner: Option<usize>, is_latin: bool, kind: fn(&mut Wer)| {
-        let sure = owner.is_some_and(|o| reference[o].sure());
-        for w in std::iter::once(&mut out.all).chain(sure.then_some(&mut out.sure)) {
-            kind(w);
-            w.latin_errors += usize::from(is_latin);
-        }
+        let unsure = owner.is_some_and(|o| !reference[o].majority());
+        let w = if unsure {
+            &mut out.unsure
+        } else {
+            &mut out.main
+        };
+        kind(w);
+        w.latin_errors += usize::from(is_latin);
     };
     let (mut i, mut j) = (n, m);
     while i > 0 || j > 0 {
@@ -280,7 +289,7 @@ pub fn wer(reference: &[String], hyp: &[String]) -> Wer {
             of: 1,
         })
         .collect();
-    score(&reference, hyp).all
+    score(&reference, hyp).main
 }
 
 #[cfg(test)]
@@ -295,14 +304,14 @@ mod tests {
     }
 
     #[test]
-    fn identical_inputs_give_themselves_all_sure() {
+    fn identical_inputs_give_themselves_all_agreed() {
         let c = consensus(&[
             heard("Привет, мир!"),
             heard("привет мир"),
             heard("Привет мир"),
         ]);
         assert_eq!(texts(&c), "привет мир");
-        assert!(c.iter().all(|a| a.sure() && a.of == 3));
+        assert!(c.iter().all(|a| a.majority() && a.agree == 3 && a.of == 3));
     }
 
     #[test]
@@ -362,13 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn sure_only_scoring_skips_errors_on_unsure_words() {
-        let c = consensus(&[heard("a b c"), heard("a x c"), heard("a b c")]);
+    fn a_slot_without_a_majority_is_scored_apart() {
+        // The middle slot is 1/1/1: the engine order picks "b", but no engine may score on it.
+        let c = consensus(&[heard("a b c"), heard("a x c"), heard("a y c")]);
+        assert_eq!(texts(&c), "a b c");
         let s = score(&c, &words("a z c"));
-        assert_eq!((s.all.sub, s.sure.sub), (1, 0));
-        assert_eq!((s.all.words, s.sure.words), (3, 2));
+        assert_eq!((s.main.sub, s.unsure.sub), (0, 1));
+        assert_eq!((s.main.words, s.unsure.words), (2, 1));
+        let s = score(&c, &words("a b c"));
+        assert_eq!((s.main.errors(), s.unsure.errors()), (0, 0));
         let s = score(&c, &words("q b c"));
-        assert_eq!((s.all.sub, s.sure.sub), (1, 1));
+        assert_eq!((s.main.sub, s.unsure.sub), (1, 0));
+        // A 2-1 slot is a majority: the engine in the minority makes an error there.
+        let c = consensus(&[heard("a b c"), heard("a x c"), heard("a b c")]);
+        assert_eq!(score(&c, &words("a x c")).main.sub, 1);
     }
 
     mod props {
@@ -382,7 +398,7 @@ mod tests {
                 let c = consensus(&vec![one.clone(); n]);
                 let want: Vec<String> = one.iter().map(|h| h.word.clone()).collect();
                 prop_assert_eq!(c.iter().map(|a| a.word.clone()).collect::<Vec<_>>(), want.clone());
-                prop_assert!(c.iter().all(|a| a.agree == n && a.sure()));
+                prop_assert!(c.iter().all(|a| a.agree == n && a.majority()));
                 prop_assert_eq!(wer(&want, &want).errors(), 0);
             }
 
