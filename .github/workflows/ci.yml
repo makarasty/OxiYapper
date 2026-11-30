@@ -1,4 +1,4 @@
-name: ci
+﻿name: ci
 
 on:
   push:
@@ -228,10 +228,16 @@ jobs:
       CARGO_TARGET_DIR: C:/t
       # Build only, nothing runs here: native keeps one CUDA arch (OFF builds every arch, past the 70 min limit).
       GGML_NATIVE: "ON"
+      # The VS generator would use the image's default MSVC 14.52; Ninja takes the cl.exe that msvc-dev-cmd puts on PATH.
+      CMAKE_GENERATOR: Ninja
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # CUDA 13.3.1 (latest) cudafe++ crashes (0xC0000005) with the image's MSVC 14.52 (2026-11); 14.44 is also installed.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          toolset: 14.44
       - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         with:
           # windows-latest is windows-2025-vs2026 (VS 18): CUDA 12.6 has no VS 2026 integration ("No CUDA toolset found").
