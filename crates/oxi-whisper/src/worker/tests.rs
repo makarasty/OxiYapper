@@ -235,7 +235,7 @@ fn serve_frames(requests: &[Request<'_>]) -> Vec<Reply> {
         write_frame(&mut wire, &r.to_bytes()).unwrap();
     }
     let out = Arc::new(std::sync::Mutex::new(Vec::new()));
-    serve(Cursor::new(wire), Shared(Arc::clone(&out)), || {}).unwrap();
+    serve(Cursor::new(wire), Shared(Arc::clone(&out)), |_| {}).unwrap();
     let bytes = out.lock().unwrap().clone();
     let mut bytes = Cursor::new(bytes);
     let mut replies = Vec::new();
@@ -283,7 +283,7 @@ fn serve_ends_on_a_request_it_cannot_read() {
     )
     .unwrap();
     let mut out = Vec::new();
-    serve(Cursor::new(wire), &mut out, || {}).unwrap();
+    serve(Cursor::new(wire), &mut out, |_| {}).unwrap();
     assert!(out.is_empty(), "nothing after a wrong request");
 }
 
@@ -524,11 +524,12 @@ mod hung {
     }
 }
 
-/// The trim hook runs once per reply (a Load and each job answer), and not for a request that
-/// has no reply.
+/// The hook runs once per reply (a Load and each job answer), not for a request that has no reply,
+/// and is told the model is not on a GPU while none is loaded.
 #[test]
 fn the_after_reply_hook_runs_once_per_reply() {
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let run = |id| Request::Transcribe {
         id,
         language: Language::EN,
@@ -540,11 +541,27 @@ fn the_after_reply_hook_runs_once_per_reply() {
         write_frame(&mut wire, &r.to_bytes()).unwrap();
     }
     let mut out = Vec::new();
-    serve(Cursor::new(wire), &mut out, || {
+    serve(Cursor::new(wire), &mut out, |gpu| {
         CALLS.fetch_add(1, Ordering::SeqCst);
+        GPU.fetch_or(gpu, Ordering::SeqCst);
     })
     .unwrap();
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert!(!GPU.load(Ordering::SeqCst), "no model, no GPU");
     // The real hook is harmless on the test process too.
-    trim_memory();
+    trim_memory(false);
+    trim_memory(true);
+}
+
+/// Only a model in VRAM is trimmed: on the CPU the weights are process memory and the next job
+/// would fault them all back; a failed load has nothing to trim.
+#[test]
+fn only_a_gpu_model_is_trimmed() {
+    let on = |device: Option<&str>| LoadInfo {
+        device: device.map(str::to_owned),
+        warning: None,
+    };
+    assert!(runs_on_gpu(Some(&on(Some("Vulkan0")))));
+    assert!(!runs_on_gpu(Some(&on(None))), "CPU");
+    assert!(!runs_on_gpu(None), "no model");
 }

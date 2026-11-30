@@ -578,11 +578,11 @@ pub fn child_main(list: bool) -> i32 {
 }
 
 /// Answers the requests of `input` on `output` until `input` ends; the model is freed on return.
-/// `after_reply` runs once each reply is written and flushed.
+/// `after_reply` runs once each reply is written and flushed, told whether the model is on a GPU.
 fn serve(
     input: impl Read + Send + 'static,
     mut output: impl Write,
-    after_reply: fn(),
+    after_reply: fn(bool),
 ) -> io::Result<()> {
     let cancelled = Arc::new(AtomicU32::new(0));
     let (tx, requests) = mpsc::channel();
@@ -663,25 +663,34 @@ fn serve(
             Request::Cancel(_) => continue,
         };
         write_frame(&mut output, &reply.to_bytes())?;
-        after_reply();
+        after_reply(runs_on_gpu(engine.as_ref().map(Engine::info)));
     }
     Ok(())
 }
 
-/// Hands the child's idle pages back to the OS once the reply is out (never before it, so the daemon
-/// is not kept waiting): the model sits in VRAM and a job touches about 60 MB of host memory, but
-/// the rest of the working set, load-time staging included, stays resident for nothing. Measured:
-/// idle private working set 128 MB to under 20 MB, no speed change.
+/// Whether a model with this load answer sits in VRAM (its weights are not host memory).
+fn runs_on_gpu(info: Option<&LoadInfo>) -> bool {
+    info.is_some_and(|i| i.device.is_some())
+}
+
+/// Hands the idle pages of a GPU child back to the OS once the reply is out (never before it, so the
+/// daemon is not kept waiting): the weights sit in VRAM and a job touches about 60 MB of host memory,
+/// but load staging and driver pages stayed resident for nothing. Measured: idle private working set
+/// 128 MB to under 20 MB, no speed change. Never on the CPU: there the weights (1.5 to 3 GB) are
+/// ordinary process memory, and the next job would fault them all back.
 #[cfg(windows)]
-fn trim_memory() {
+fn trim_memory(on_gpu: bool) {
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !on_gpu {
+        return;
+    }
     // SAFETY: the pseudo-handle of this process is always valid; a failure only leaves the pages.
     unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
 }
 
 #[cfg(not(windows))]
-fn trim_memory() {}
+fn trim_memory(_on_gpu: bool) {}
 
 // ---- the daemon's side ----
 
