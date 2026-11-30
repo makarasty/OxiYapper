@@ -189,6 +189,8 @@ pub fn spawn(
 
 /// `Status.backend` while no model is loaded (the coordinator's value before the first load).
 pub(super) const NO_BACKEND: &str = "none";
+/// Why the GPU is off after its engine process stopped twice in one job.
+const GPU_DIED_TWICE: &str = "the GPU engine process stopped twice";
 /// How long a model only a test asked for stays with no further test request.
 const TEST_MODEL_IDLE: Duration = Duration::from_secs(60);
 
@@ -952,18 +954,35 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 tracing::warn!("recording too long for the speech engine");
                 return Ok(None);
             }
-            // A child that died or was killed says nothing about the GPU: one fresh child on the
-            // same device runs the job again; only a failure the engine reports itself pins CPU.
+            // A child that died or was killed (ggml-vulkan exits the process on a lost device, so
+            // the GPU's own failure often looks like this): one fresh child on the same device runs
+            // the job again. A second death on a GPU is the GPU's verdict: this job on CPU, then
+            // CPU until a config change. On the CPU the job fails.
             if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
-                self.loaded = None;
-                if respawned {
+                let on_gpu = self
+                    .loaded
+                    .take()
+                    .is_some_and(|engine| engine.info().device.is_some());
+                if !respawned {
+                    respawned = true;
+                    tracing::warn!("the speech engine process died ({e:#}), starting a new one");
+                    self.ensure_loaded(None)?;
+                    continue;
+                }
+                if !on_gpu {
                     tracing::warn!("transcription failed, the worker died again: {e:#}");
                     return Ok(None);
                 }
-                respawned = true;
-                tracing::warn!("the speech engine process died ({e:#}), starting a new one");
-                self.ensure_loaded(None)?;
-                continue;
+                tracing::warn!("the GPU engine process stopped twice, retrying on CPU");
+                self.ensure_loaded(Some(GPU_DIED_TWICE.into()))?;
+                match self.run(samples) {
+                    Ok(t) => break t,
+                    Err(e) => {
+                        tracing::warn!("transcription failed: {e:#}");
+                        self.drop_if_dead();
+                        return Ok(None);
+                    }
+                }
             }
             let on_gpu = self
                 .loaded
@@ -980,11 +999,19 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 Ok(t) => break t,
                 Err(e) => {
                     tracing::warn!("transcription failed: {e:#}");
+                    self.drop_if_dead();
                     return Ok(None);
                 }
             }
         };
         Ok(Some(transcript))
+    }
+
+    /// An engine whose process is gone is not kept for the next job.
+    fn drop_if_dead(&mut self) {
+        if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
+            self.loaded = None;
+        }
     }
 
     /// The `[text]` options for a clip of `samples`; nothing held (`can_hold` false).
@@ -1136,7 +1163,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     }
 }
 
-pub(super) use child::list_devices;
+pub(super) use child::{list_devices, refresh_devices};
 
 #[cfg(test)]
 mod tests;

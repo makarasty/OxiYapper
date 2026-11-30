@@ -1899,11 +1899,11 @@ fn a_dead_engine_process_gets_a_fresh_one_on_the_same_device_not_a_cpu_pin() {
     assert!(w.cpu_reason.is_none(), "no CPU pin");
     assert!(w.loaded.as_ref().is_some_and(|e| e.info().device.is_some()));
 }
-
-/// A second death in the same job ends it: no CPU load, no pin, the machine is told the model is
-/// gone, and the next job starts a fresh engine on the device.
+/// ggml-vulkan exits the process on a lost device, so a GPU engine that dies twice in one job is
+/// the GPU's verdict (ARCHITECTURE 11 item 25): this job runs again on CPU, which stays until a
+/// config change. The reason says what happened.
 #[test]
-fn an_engine_that_dies_twice_ends_the_job_without_a_cpu_pin() {
+fn a_gpu_engine_that_dies_twice_runs_the_job_on_cpu_and_pins_it() {
     let (r, s) = (rig("diedtwice"), Script::new());
     s.deaths.set(2);
     let (mut w, rx) = worker(&s, &r);
@@ -1911,14 +1911,48 @@ fn an_engine_that_dies_twice_ends_the_job_without_a_cpu_pin() {
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
     job(&mut w);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(
+        s.calls(),
+        [DeviceChoice::Auto, DeviceChoice::Auto, DeviceChoice::Cpu]
+    );
+    assert_eq!(w.cpu_reason.as_deref(), Some(GPU_DIED_TWICE));
+    job(&mut w);
+    assert_eq!(s.calls().len(), 3, "CPU stays loaded");
+}
+
+/// The CPU engine of the retry dies too: the job fails, and the machine is told nothing is loaded.
+#[test]
+fn a_third_death_in_one_job_ends_it_and_the_machine_is_told() {
+    let (r, s) = (rig("diedthrice"), Script::new());
+    s.deaths.set(3);
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    job(&mut w);
     assert_eq!(text(&rx), None);
     assert_eq!(event(&rx), Event::ModelDropped);
-    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Auto]);
-    assert!(w.cpu_reason.is_none(), "no CPU pin");
     assert!(w.loaded.is_none());
+}
+
+/// On the CPU a dead engine gets one fresh process, a second death fails the job; no pin either way.
+#[test]
+fn a_cpu_engine_that_dies_gets_one_fresh_process_then_the_job_fails() {
+    let (r, s) = (rig("cpudied"), Script::new());
+    s.deaths.set(1);
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Cpu)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
     job(&mut w);
     assert_eq!(text(&rx).as_deref(), Some("hello "));
-    assert_eq!(s.calls()[2], DeviceChoice::Auto, "still the GPU");
+    assert_eq!(s.calls(), [DeviceChoice::Cpu, DeviceChoice::Cpu]);
+    s.deaths.set(2);
+    job(&mut w);
+    assert_eq!(text(&rx), None);
+    assert_eq!(s.calls().len(), 3);
+    assert!(w.cpu_reason.is_none(), "CPU needs no pin");
 }
 
 /// A recognition test of another model takes the dictation model's place and leaves the machine
