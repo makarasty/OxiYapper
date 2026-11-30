@@ -11,6 +11,12 @@
 //! goes in unprocessed) and `--ctx both` runs each record with `Full` and with `Fit` against the
 //! stored text. `--no-text` prints no transcript, only counts, timings and error rates.
 //!
+//! Consensus score (R6.1): `--history --models <a>,<b>,<c> --consensus` runs each model over the same
+//! records (loaded once, unloaded before the next) and scores it against the ROVER consensus of the
+//! other models (of all of them when fewer than 3 others): word errors, errors on sure words only,
+//! Latin-word errors, times. `--bands 2-5:17,5-15:17` takes the newest records of each length band
+//! (seconds, upper end excluded). With `--no-text` only numbers are printed.
+//!
 //! Word times: `--history --timings live|tokens|turbo|large-v3|tiny` scores the times of the records (whisper's token
 //! timestamps, or DTW with that preset) against the voice gate. Numbers only (arch-plan 8.2).
 //!
@@ -20,6 +26,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,8 +35,10 @@ use oxi_core::audio;
 use oxi_core::config::{Audio, AudioCtx};
 use oxi_core::device::DeviceChoice;
 use oxi_core::history::{self, Meta, Status};
+use oxi_core::rover::{self, Agreed, Heard};
 use oxi_core::strings;
 use oxi_core::text::Outcome;
+use oxi_core::tuning;
 use oxi_core::types::{Language, Millis};
 use oxi_platform::capture::{Capture, CaptureEvent, CpalCapture, LevelMeter};
 use oxi_platform::wav::{read_wav_mono_f32, write_wav};
@@ -54,6 +63,10 @@ impl std::fmt::Display for Usage {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one bool per command-line flag"
+)]
 struct Args {
     dir: PathBuf,
     model: PathBuf,
@@ -72,7 +85,16 @@ struct Args {
     limit: usize,
     /// `--timings`: score word times of the History records instead of transcribing them.
     timings: Option<BenchTiming>,
+    /// `--models a,b,c`: the engines of a `--consensus` run, in the fixed order that settles ties.
+    models: Vec<PathBuf>,
+    consensus: bool,
+    /// `--bands 2-5:17,5-15:17`: seconds `min-max` (max excluded) and how many records of each, in
+    /// place of `--min-s`/`--max-s`/`--limit`.
+    bands: Vec<Band>,
 }
+
+/// A length band of a `--bands` selection: seconds from, seconds to (excluded), records.
+type Band = (u64, u64, usize);
 
 /// What `--timings` scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +120,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
     let (mut no_text, mut history) = (false, false);
     let (mut ctx, mut min_s, mut max_s, mut limit) = (Ctx::Full, 0, u64::MAX, 20);
     let mut timings = None;
+    let (mut models, mut consensus, mut bands) = (Vec::new(), false, Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -107,8 +130,9 @@ fn parse_args(args: &[String]) -> Result<Args> {
             "--vram" => vram = true,
             "--no-text" => no_text = true,
             "--history" => history = true,
+            "--consensus" => consensus = true,
             "--model" | "--prompt-file" | "--gpu" | "--lang" | "--cut-end-ms" | "--ctx"
-            | "--min-s" | "--max-s" | "--limit" | "--timings" => {
+            | "--min-s" | "--max-s" | "--limit" | "--timings" | "--models" | "--bands" => {
                 let value = it
                     .next()
                     .with_context(|| format!("{arg} needs a value\n{USAGE}"))?;
@@ -121,6 +145,8 @@ fn parse_args(args: &[String]) -> Result<Args> {
                     "--max-s" => max_s = value.parse().context("--max-s")?,
                     "--limit" => limit = value.parse().context("--limit")?,
                     "--timings" => timings = Some(parse_timing(value)?),
+                    "--models" => models = value.split(',').map(PathBuf::from).collect(),
+                    "--bands" => bands = parse_bands(value)?,
                     "--ctx" => {
                         ctx = match value.as_str() {
                             "full" => Ctx::Full,
@@ -140,7 +166,10 @@ fn parse_args(args: &[String]) -> Result<Args> {
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
         // shortcut: no default model, the models dir needs the platform paths (M4); add then.
-        model: model.with_context(|| format!("--model is required\n{USAGE}"))?,
+        // A `--models` run has no single model; the first stands in for the shared checks.
+        model: model
+            .or_else(|| models.first().cloned())
+            .with_context(|| format!("--model is required\n{USAGE}"))?,
         gpu,
         lang,
         prompt_file,
@@ -154,7 +183,24 @@ fn parse_args(args: &[String]) -> Result<Args> {
         max_s,
         limit,
         timings,
+        models,
+        consensus,
+        bands,
     })
+}
+
+/// `2-5:17,5-15:17`: seconds from-to (to excluded) and a record count, one band after the other.
+fn parse_bands(value: &str) -> Result<Vec<Band>> {
+    let band = |s: &str| -> Option<Band> {
+        let (range, limit) = s.split_once(':')?;
+        let (lo, hi) = range.split_once('-')?;
+        let (lo, hi) = (lo.parse().ok()?, hi.parse().ok()?);
+        (lo < hi).then_some((lo, hi, limit.parse().ok()?))
+    };
+    value
+        .split(',')
+        .map(|s| band(s).with_context(|| format!("--bands is <from>-<to>:<count>,..., not {s:?}")))
+        .collect()
 }
 
 /// MiB of GPU memory in use, from `nvidia-smi`; `None` when the tool is missing.
@@ -201,11 +247,31 @@ struct Record {
     reference: String,
 }
 
-/// Newest-first records of the History folder `args.dir` that finished (`done`), have text and
-/// last `min_s..=max_s` seconds. Read only: json and txt are read in place, nothing is copied.
-fn history_records(args: &Args) -> Result<Vec<Record>> {
-    let mut days: Vec<PathBuf> = fs::read_dir(&args.dir)
-        .with_context(|| format!("read {}", args.dir.display()))?
+/// The records a `--history` run takes: the `--bands`, else the newest `--limit` of
+/// `--min-s..=--max-s` seconds. Errors when nothing matches.
+fn select_records(args: &Args) -> Result<Vec<Record>> {
+    let mut out = Vec::new();
+    if args.bands.is_empty() {
+        let range = args.min_s.saturating_mul(1000)..=args.max_s.saturating_mul(1000);
+        out = history_records(&args.dir, &range, args.limit)?;
+    }
+    for &(from, to, limit) in &args.bands {
+        // `to` is left out of the band so no record falls in two.
+        let range = from.saturating_mul(1000)..=to.saturating_mul(1000) - 1;
+        out.extend(history_records(&args.dir, &range, limit)?);
+    }
+    if out.is_empty() {
+        bail!("no matching done records in {}", args.dir.display());
+    }
+    Ok(out)
+}
+
+/// Newest-first records of the History folder `dir` that finished (`done`), have text and last
+/// `range` milliseconds, at most `limit`. Read only: json and txt are read in place, nothing is
+/// copied.
+fn history_records(dir: &Path, range: &RangeInclusive<u64>, limit: usize) -> Result<Vec<Record>> {
+    let mut days: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| {
             p.is_dir()
@@ -213,7 +279,6 @@ fn history_records(args: &Args) -> Result<Vec<Record>> {
         })
         .collect();
     days.sort_unstable_by(|a, b| b.cmp(a));
-    let range = args.min_s.saturating_mul(1000)..=args.max_s.saturating_mul(1000);
     let mut out = Vec::new();
     for day in days {
         let mut jsons: Vec<PathBuf> = fs::read_dir(&day)?
@@ -222,7 +287,7 @@ fn history_records(args: &Args) -> Result<Vec<Record>> {
             .collect();
         jsons.sort_unstable_by(|a, b| b.cmp(a));
         for json in jsons {
-            if out.len() >= args.limit {
+            if out.len() >= limit {
                 return Ok(out);
             }
             let Some(meta) = fs::read_to_string(&json)
@@ -349,10 +414,7 @@ fn run_ctx(
 /// text. Prints numbers per record (the text too, unless `--no-text`) and the totals.
 #[allow(clippy::cast_precision_loss, reason = "record counts are tiny")]
 fn run_history(args: &Args, engine: &mut Engine, assets: &TextAssets) -> Result<()> {
-    let records = history_records(args)?;
-    if records.is_empty() {
-        bail!("no matching done records in {}", args.dir.display());
-    }
+    let records = select_records(args)?;
     let modes: &[AudioCtx] = match args.ctx {
         Ctx::Full => &[AudioCtx::Full],
         Ctx::Fit => &[AudioCtx::Fit],
@@ -409,6 +471,177 @@ fn run_history(args: &Args, engine: &mut Engine, assets: &TextAssets) -> Result<
         );
     }
     println!("worst lost words in one record: {worst_lost}");
+    Ok(())
+}
+
+/// What one `--consensus` run found, per model in `--models` order: the normalised words of each
+/// record and the milliseconds each took.
+struct Runs {
+    names: Vec<String>,
+    words: Vec<Vec<Vec<String>>>,
+    times: Vec<Vec<u128>>,
+}
+
+/// The reference of record `rec` for model `m`: the consensus of the other models when at least
+/// [`MIN_OTHERS`] remain, else of all of them.
+fn reference_for(runs: &Runs, m: usize, rec: usize) -> Vec<Agreed> {
+    let leave_out = runs.names.len() > MIN_OTHERS;
+    let seqs: Vec<Vec<Heard>> = runs
+        .words
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !leave_out || *k != m)
+        .map(|(_, w)| {
+            w[rec]
+                .iter()
+                .map(|word| Heard {
+                    word: word.clone(),
+                    p: None,
+                })
+                .collect()
+        })
+        .collect();
+    rover::consensus(&seqs)
+}
+
+/// Fewest other models whose agreement stands as the reference of one model; below it the model
+/// is scored against all of them, itself included.
+const MIN_OTHERS: usize = 3;
+
+/// The table of a `--consensus` run: a note on the reference, then a line per model. Numbers only.
+#[allow(clippy::cast_precision_loss, reason = "counts are tiny")]
+fn consensus_table(runs: &Runs) -> Vec<String> {
+    let n = runs.names.len();
+    let mut out = vec![if n > MIN_OTHERS {
+        format!(
+            "reference of each model: ROVER of the other {} models",
+            n - 1
+        )
+    } else {
+        format!(
+            "reference of each model: ROVER of all {n} models, itself included (fewer than \
+             {MIN_OTHERS} others), so scores are flattering"
+        )
+    }];
+    out.push(
+        "model\trecords\tref words\tunsure\tWER %\tsub/ins/del\tsure WER %\tsure words\t\
+         Latin errors\tLatin words\tp50 ms\tp95 ms"
+            .to_owned(),
+    );
+    for (m, name) in runs.names.iter().enumerate() {
+        let (mut total, mut sure) = (rover::Scored::default(), 0);
+        let (mut ref_words, mut unsure) = (0, 0);
+        for (rec, hyp) in runs.words[m].iter().enumerate() {
+            let reference = reference_for(runs, m, rec);
+            ref_words += reference.len();
+            unsure += reference.iter().filter(|a| !a.sure()).count();
+            let s = rover::score(&reference, hyp);
+            total.all.add(&s.all);
+            total.sure.add(&s.sure);
+            sure += s.sure.words;
+        }
+        let mut times = runs.times[m].clone();
+        times.sort_unstable();
+        out.push(format!(
+            "{name}\t{}\t{ref_words}\t{unsure} ({:.1} %)\t{:.2}\t{}/{}/{}\t{:.2}\t{sure}\t{}\t{}\t{}\t{}",
+            runs.words[m].len(),
+            100.0 * unsure as f64 / ref_words.max(1) as f64,
+            100.0 * total.all.rate(),
+            total.all.sub,
+            total.all.ins,
+            total.all.del,
+            100.0 * total.sure.rate(),
+            total.all.latin_errors,
+            total.all.latin_words,
+            percentile(&times, 50),
+            percentile(&times, 95),
+        ));
+    }
+    out
+}
+
+/// `--models a,b,c --consensus`: every model, one after the other (loaded once, unloaded before
+/// the next), over the same History records; each model is scored against the ROVER consensus
+/// of the others. With `--no-text` nothing printed is a word of the recordings.
+fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
+    if !args.history || args.models.len() < 2 {
+        bail!("--consensus needs --history and --models with at least two models\n{USAGE}");
+    }
+    let records = select_records(args)?;
+    // Read once: a model run costs minutes, a wav read milliseconds, but memory is the same.
+    let clips: Vec<Vec<f32>> = records
+        .iter()
+        .filter_map(|r| read_wav_mono_f32(&r.wav).ok())
+        .filter(|(_, rate)| *rate == audio::SAMPLE_RATE)
+        .map(|(mono, _)| mono)
+        .collect();
+    println!(
+        "records {} selected, {} readable at {} Hz; audio {:.0} s",
+        records.len(),
+        clips.len(),
+        audio::SAMPLE_RATE,
+        clips.iter().map(Vec::len).sum::<usize>() as f64 / f64::from(audio::SAMPLE_RATE)
+    );
+    if clips.is_empty() {
+        bail!("no readable records");
+    }
+    let mut runs = Runs {
+        names: Vec::new(),
+        words: Vec::new(),
+        times: Vec::new(),
+    };
+    for model in &args.models {
+        pipeline::verify_hash(model)?;
+        print_vram(args, "before load");
+        let started = Instant::now();
+        let mut engine = Engine::load(model, &args.gpu)?;
+        let name = model
+            .file_stem()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        println!(
+            "{name}: loaded in {} ms on {}",
+            started.elapsed().as_millis(),
+            engine.info().device.as_deref().unwrap_or("CPU")
+        );
+        print_vram(args, "after load");
+        // The first run pays one-off costs (kernels, buffers); keep it out of the timings.
+        run_ctx(&mut engine, AudioCtx::Full, &clips[0], args, assets)?;
+        let (mut words, mut times) = (Vec::new(), Vec::new());
+        for clip in &clips {
+            let (ms, text) = run_ctx(&mut engine, AudioCtx::Full, clip, args, assets)?;
+            times.push(ms);
+            words.push(tuning::words(&text));
+        }
+        print_vram(args, "after run");
+        drop(engine);
+        print_vram(args, "after unload");
+        runs.names.push(name);
+        runs.words.push(words);
+        runs.times.push(times);
+    }
+    for line in consensus_table(&runs) {
+        println!("{line}");
+    }
+    println!("limit: an error every model makes is not seen");
+    if !args.no_text {
+        for rec in 0..clips.len() {
+            let text: Vec<String> = rover::consensus(
+                &(0..runs.names.len())
+                    .map(|m| rover::heard(&runs.words[m][rec].join(" ")))
+                    .collect::<Vec<_>>(),
+            )
+            .iter()
+            .map(|a| {
+                if a.sure() {
+                    a.word.clone()
+                } else {
+                    format!("[{}]", a.word)
+                }
+            })
+            .collect();
+            println!("#{rec}\t{}", text.join(" "));
+        }
+    }
     Ok(())
 }
 
@@ -520,10 +753,7 @@ fn capped(words: &[(Span, usize)]) -> Vec<Span> {
 /// `--timings`: word times of the History records, by one method, scored against the gate. Read
 /// only; numbers only, no text is printed.
 fn run_timings(args: &Args, timing: BenchTiming) -> Result<()> {
-    let records = history_records(args)?;
-    if records.is_empty() {
-        bail!("no matching done records in {}", args.dir.display());
-    }
+    let records = select_records(args)?;
     let started = Instant::now();
     let mut engine = match timing {
         BenchTiming::Live => {
@@ -661,6 +891,9 @@ pub fn run(args: &[String]) -> Result<()> {
         None => TextAssets::default(),
     };
 
+    if args.consensus {
+        return run_consensus(&args, &assets);
+    }
     pipeline::verify_hash(&args.model)?;
     if let Some(timing) = args.timings {
         return run_timings(&args, timing);
@@ -909,6 +1142,54 @@ mod tests {
     fn the_capped_variant_cuts_only_long_words() {
         let words = [((0, 5000), 3), ((6000, 6200), 3)];
         assert_eq!(capped(&words), [(0, 360), (6000, 6200)]);
+    }
+
+    #[test]
+    fn consensus_flags_parse_and_bands_leave_out_their_upper_end() {
+        let a = parse_args(&strs(&[
+            "d",
+            "--history",
+            "--consensus",
+            "--models",
+            "a.bin,b.bin,c.bin",
+            "--bands",
+            "2-5:17,5-15:3",
+        ]))
+        .unwrap();
+        assert!(a.consensus);
+        assert_eq!(a.models.len(), 3);
+        assert_eq!(a.model, PathBuf::from("a.bin"));
+        assert_eq!(a.bands, [(2, 5, 17), (5, 15, 3)]);
+        for bad in ["5-2:1", "2-5", "x-5:1", "2-5:x"] {
+            assert!(parse_bands(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn runs(sets: &[&[&str]]) -> Runs {
+        Runs {
+            names: (0..sets.len()).map(|i| format!("m{i}")).collect(),
+            words: sets
+                .iter()
+                .map(|s| vec![s.iter().map(|w| (*w).to_owned()).collect()])
+                .collect(),
+            times: vec![vec![10, 20]; sets.len()],
+        }
+    }
+
+    #[test]
+    fn consensus_table_scores_each_model_against_the_others_and_says_which() {
+        let same: &[&str] = &["a", "b", "docker"];
+        // Three models: the reference is all three, so the odd one is outvoted but not alone.
+        let t = consensus_table(&runs(&[same, same, &["a", "b", "podman"]]));
+        assert!(t[0].contains("all 3 models"), "{}", t[0]);
+        assert!(t[2].contains("\t0.00\t0/0/0\t"), "{}", t[2]);
+        assert!(t[4].contains("\t33.33\t1/0/0\t"), "{}", t[4]);
+        // Four models: each is scored against the other three.
+        let t = consensus_table(&runs(&[same, same, same, &["a", "b", "podman"]]));
+        assert!(t[0].contains("other 3 models"), "{}", t[0]);
+        assert!(t[2].contains("\t0.00\t0/0/0\t"), "{}", t[2]);
+        assert!(t[5].contains("\t33.33\t1/0/0\t"), "{}", t[5]);
+        assert!(t[5].contains("\t1\t3\t"), "Latin errors 1 of 3: {}", t[5]);
     }
 
     #[test]
