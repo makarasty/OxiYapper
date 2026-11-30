@@ -17,6 +17,7 @@ metal = ["whisper-rs/metal"]
 oxi-core.workspace = true
 whisper-rs = { workspace = true, features = ["raw-api"] } # raw-api re-exports whisper-rs-sys: ggml device list
 thiserror.workspace = true
+serde_json.workspace = true # Load and SetAdvanced of the worker child (src/worker.rs)
 
 [dev-dependencies]
 oxi-platform.workspace = true # WAV reader for the jfk.wav test

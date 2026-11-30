@@ -1,0 +1,743 @@
+//! Whisper in a child process of the same exe (ARCHITECTURE section 8, ROADMAP R6.2).
+//!
+//! Why: ggml-vulkan keeps its device (and the driver DLLs) until the process exits, so a daemon
+//! that loaded a model once never returned to its idle size. The model lives in a child that
+//! exits on unload; the daemon never loads ggml itself.
+//!
+//! Design:
+//! - `<exe> --whisper-child` is the child: it serves requests on stdin and answers on stdout.
+//!   `--whisper-child --list-devices` writes the GPU list as one `Devices` frame and exits.
+//! - A frame is a `u32` LE body length, then the body, whose first byte is the tag. Load and
+//!   `SetAdvanced` carry JSON (the config types already have serde); audio and the transcript are
+//!   binary little-endian, so a NaN or a non-UTF-8 byte cannot break a reply.
+//! - Daemon to child: `Load`, `SetAdvanced`, `SetTokenTimes`, `Transcribe(id, ..)`, `Cancel(id)`. Child to
+//!   daemon: `Loaded`, `Progress`, `Transcript`, `Failed(kind, message)`, `Devices`. A failure travels as
+//!   a kind, so out of memory and cancelled come back as [`Error::OutOfMemory`] and
+//!   [`Error::Cancelled`]; anything else is [`Error::Worker`].
+//! - A reader thread of the child sets the abort flag on `Cancel(id)`, so a run that is being
+//!   stopped answers at once. A cancel of an older run is ignored by its id.
+//! - End of stdin ends the child: dropping the [`Client`] is the unload. A child that dies is an
+//!   error for the job in hand, and the next load starts a fresh one.
+//! - No frame content (text, prompt, audio) is ever logged; the child logs nothing.
+
+use std::borrow::Cow;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use oxi_core::config::Advanced;
+use oxi_core::device::{Device, DeviceChoice};
+use oxi_core::machine::EngineWarning;
+use oxi_core::types::{Language, Millis};
+
+use crate::{Cancel, Engine, Error, LoadInfo, Segment, Transcript, Word, list_devices};
+
+/// The hidden first argument that makes the exe a whisper child.
+pub const CHILD_ARG: &str = "--whisper-child";
+/// With [`CHILD_ARG`]: print the GPU list and exit.
+pub const LIST_ARG: &str = "--list-devices";
+
+/// The longest frame taken: two hours of 16 kHz f32 is 460 MB.
+const MAX_FRAME: usize = 1 << 29;
+/// How often a run in hand looks at its cancel check.
+const POLL: Duration = Duration::from_millis(20);
+/// How long a dropped client lets its child end by itself before killing it.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+}
+
+fn ended() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "whisper worker ended")
+}
+
+// ---- frames ----
+
+fn write_frame(out: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(body.len()).map_err(|_| invalid("frame too long"))?;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(body)?;
+    out.flush()
+}
+
+/// The next frame body; `None` when the stream ended between frames.
+fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut head = [0_u8; 4];
+    match input.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(head) as usize;
+    if len > MAX_FRAME {
+        return Err(invalid("frame too long"));
+    }
+    // Read what comes, not `vec![0; len]`: a wrong length reserves nothing.
+    let mut body = Vec::new();
+    input.take(len as u64).read_to_end(&mut body)?;
+    if body.len() == len {
+        Ok(Some(body))
+    } else {
+        Err(ended())
+    }
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    out.push(u8::from(s.is_some()));
+    if let Some(s) = s {
+        put_str(out, s);
+    }
+}
+
+fn put_opt_ms(out: &mut Vec<u8>, t: Option<Millis>) {
+    out.push(u8::from(t.is_some()));
+    if let Some(t) = t {
+        out.extend_from_slice(&t.0.to_le_bytes());
+    }
+}
+
+/// A reader over one frame body; a short or wrong body is `InvalidData`.
+struct Cur<'a>(&'a [u8]);
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(invalid("short frame"));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut a = [0; N];
+        a.copy_from_slice(self.take(N)?);
+        Ok(a)
+    }
+
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_le_bytes(self.array()?))
+    }
+
+    fn ms(&mut self) -> io::Result<Millis> {
+        Ok(Millis(u64::from_le_bytes(self.array()?)))
+    }
+
+    fn str(&mut self) -> io::Result<String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| invalid("not utf-8"))
+    }
+
+    fn opt_str(&mut self) -> io::Result<Option<String>> {
+        if self.u8()? == 0 {
+            return Ok(None);
+        }
+        self.str().map(Some)
+    }
+
+    fn opt_ms(&mut self) -> io::Result<Option<Millis>> {
+        if self.u8()? == 0 {
+            return Ok(None);
+        }
+        self.ms().map(Some)
+    }
+
+    /// A count that the rest of the frame could still hold at `each` bytes an item.
+    fn count(&mut self, each: usize) -> io::Result<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(each) > self.0.len() {
+            return Err(invalid("count past the frame"));
+        }
+        Ok(n)
+    }
+}
+
+// ---- requests ----
+
+/// What the daemon asks of the child.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request<'a> {
+    Load {
+        path: PathBuf,
+        choice: DeviceChoice,
+        adv: Advanced,
+    },
+    SetAdvanced(Advanced),
+    SetTokenTimes(bool),
+    /// `id` names the run for a later [`Request::Cancel`].
+    Transcribe {
+        id: u32,
+        language: Language,
+        prompt: String,
+        samples: Cow<'a, [f32]>,
+    },
+    Cancel(u32),
+}
+
+const LOAD: u8 = 1;
+const SET_ADVANCED: u8 = 2;
+const SET_TOKEN_TIMES: u8 = 3;
+const TRANSCRIBE: u8 = 4;
+const CANCEL: u8 = 5;
+
+impl Request<'_> {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::Load { path, choice, adv } => {
+                out.push(LOAD);
+                // Fails only for a path that is not UTF-8: the child then reads nothing it can
+                // use, ends, and the load answers `Error::Worker`.
+                out.extend(serde_json::to_vec(&(path, choice, adv)).unwrap_or_default());
+            }
+            Self::SetAdvanced(adv) => {
+                out.push(SET_ADVANCED);
+                out.extend(serde_json::to_vec(adv).unwrap_or_default());
+            }
+            Self::SetTokenTimes(on) => out.extend([SET_TOKEN_TIMES, u8::from(*on)]),
+            Self::Transcribe {
+                id,
+                language,
+                prompt,
+                samples,
+            } => {
+                out.reserve(samples.len() * 4 + prompt.len() + 32);
+                out.push(TRANSCRIBE);
+                out.extend_from_slice(&id.to_le_bytes());
+                put_str(&mut out, language.as_str());
+                put_str(&mut out, prompt);
+                for s in samples.iter() {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            Self::Cancel(id) => {
+                out.push(CANCEL);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn from_bytes(body: &[u8]) -> io::Result<Request<'static>> {
+        let mut c = Cur(body);
+        let bad_json = |_| invalid("bad json");
+        Ok(match c.u8()? {
+            LOAD => {
+                let (path, choice, adv) = serde_json::from_slice(c.0).map_err(bad_json)?;
+                Request::Load { path, choice, adv }
+            }
+            SET_ADVANCED => Request::SetAdvanced(serde_json::from_slice(c.0).map_err(bad_json)?),
+            SET_TOKEN_TIMES => Request::SetTokenTimes(c.u8()? != 0),
+            TRANSCRIBE => {
+                let id = c.u32()?;
+                let language = c.str()?.parse().map_err(|_| invalid("unknown language"))?;
+                let prompt = c.str()?;
+                let (floats, rest) = c.0.as_chunks::<4>();
+                if !rest.is_empty() {
+                    return Err(invalid("samples are not whole floats"));
+                }
+                let samples = floats.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                Request::Transcribe {
+                    id,
+                    language,
+                    prompt,
+                    samples: Cow::Owned(samples),
+                }
+            }
+            CANCEL => Request::Cancel(c.u32()?),
+            _ => return Err(invalid("unknown request")),
+        })
+    }
+}
+
+// ---- replies ----
+
+/// Why a request failed, as far as the daemon tells the causes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    Other,
+    OutOfMemory,
+    Cancelled,
+}
+
+impl FailKind {
+    fn of(e: &Error) -> Self {
+        match e {
+            Error::OutOfMemory => Self::OutOfMemory,
+            Error::Cancelled => Self::Cancelled,
+            _ => Self::Other,
+        }
+    }
+
+    /// The error the daemon sees: the same variants an in-process engine gives.
+    #[must_use]
+    pub fn error(self, message: String) -> Error {
+        match self {
+            Self::OutOfMemory => Error::OutOfMemory,
+            Self::Cancelled => Error::Cancelled,
+            Self::Other => Error::Worker(message),
+        }
+    }
+}
+
+/// What the child answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Loaded(LoadInfo),
+    /// Percent of the run in hand.
+    Progress(u8),
+    Transcript(Transcript),
+    Failed {
+        kind: FailKind,
+        message: String,
+    },
+    Devices(Vec<Device>),
+}
+
+const LOADED: u8 = 1;
+const PROGRESS: u8 = 2;
+const TRANSCRIPT: u8 = 3;
+const FAILED: u8 = 4;
+const DEVICES: u8 = 5;
+
+impl Reply {
+    fn failed(e: &Error) -> Self {
+        Self::Failed {
+            kind: FailKind::of(e),
+            message: e.to_string(),
+        }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::Loaded(info) => {
+                out.push(LOADED);
+                put_opt_str(&mut out, info.device.as_deref());
+                match &info.warning {
+                    None => out.push(0),
+                    Some(EngineWarning::CpuFallback { reason }) => {
+                        out.push(1);
+                        put_str(&mut out, reason);
+                    }
+                    Some(EngineWarning::GpuNotFound { name }) => {
+                        out.push(2);
+                        put_str(&mut out, name);
+                    }
+                }
+            }
+            Self::Progress(percent) => out.extend([PROGRESS, *percent]),
+            Self::Transcript(t) => {
+                out.push(TRANSCRIPT);
+                out.extend_from_slice(&u32::try_from(t.segments.len()).unwrap_or(0).to_le_bytes());
+                for s in &t.segments {
+                    put_str(&mut out, &s.text);
+                    out.extend_from_slice(&s.t0.0.to_le_bytes());
+                    out.extend_from_slice(&s.t1.0.to_le_bytes());
+                    out.extend_from_slice(&s.no_speech_prob.to_le_bytes());
+                    out.extend_from_slice(&u32::try_from(s.words.len()).unwrap_or(0).to_le_bytes());
+                    for w in &s.words {
+                        put_str(&mut out, &w.text);
+                        out.extend_from_slice(&w.p.to_le_bytes());
+                        put_opt_ms(&mut out, w.t0);
+                        put_opt_ms(&mut out, w.t1);
+                    }
+                }
+            }
+            Self::Failed { kind, message } => {
+                out.extend([FAILED, *kind as u8]);
+                put_str(&mut out, message);
+            }
+            Self::Devices(list) => {
+                out.push(DEVICES);
+                out.extend_from_slice(&u32::try_from(list.len()).unwrap_or(0).to_le_bytes());
+                for d in list {
+                    put_str(&mut out, &d.name);
+                    put_str(&mut out, &d.description);
+                    out.push(u8::from(d.uma));
+                }
+            }
+        }
+        out
+    }
+
+    fn from_bytes(body: &[u8]) -> io::Result<Self> {
+        let mut c = Cur(body);
+        Ok(match c.u8()? {
+            LOADED => {
+                let device = c.opt_str()?;
+                let warning = match c.u8()? {
+                    0 => None,
+                    1 => Some(EngineWarning::CpuFallback { reason: c.str()? }),
+                    2 => Some(EngineWarning::GpuNotFound { name: c.str()? }),
+                    _ => return Err(invalid("unknown warning")),
+                };
+                Self::Loaded(LoadInfo { device, warning })
+            }
+            PROGRESS => Self::Progress(c.u8()?),
+            TRANSCRIPT => {
+                let mut segments = Vec::new();
+                for _ in 0..c.count(24)? {
+                    let text = c.str()?;
+                    let (t0, t1, no_speech_prob) = (c.ms()?, c.ms()?, c.f32()?);
+                    let mut words = Vec::new();
+                    for _ in 0..c.count(10)? {
+                        words.push(Word {
+                            text: c.str()?,
+                            p: c.f32()?,
+                            t0: c.opt_ms()?,
+                            t1: c.opt_ms()?,
+                        });
+                    }
+                    segments.push(Segment {
+                        text,
+                        t0,
+                        t1,
+                        no_speech_prob,
+                        words,
+                    });
+                }
+                Self::Transcript(Transcript { segments })
+            }
+            FAILED => {
+                let kind = match c.u8()? {
+                    1 => FailKind::OutOfMemory,
+                    2 => FailKind::Cancelled,
+                    _ => FailKind::Other,
+                };
+                Self::Failed {
+                    kind,
+                    message: c.str()?,
+                }
+            }
+            DEVICES => {
+                let mut list = Vec::new();
+                for _ in 0..c.count(9)? {
+                    list.push(Device {
+                        name: c.str()?,
+                        description: c.str()?,
+                        uma: c.u8()? != 0,
+                    });
+                }
+                Self::Devices(list)
+            }
+            _ => return Err(invalid("unknown reply")),
+        })
+    }
+}
+
+// ---- the child ----
+
+/// The child's whole life: [`CHILD_ARG`] was the first argument, `list` says [`LIST_ARG`] was
+/// the second. Returns the process exit code.
+#[must_use]
+pub fn child_main(list: bool) -> i32 {
+    let ended = if list {
+        write_frame(
+            &mut io::stdout(),
+            &Reply::Devices(list_devices()).to_bytes(),
+        )
+    } else {
+        serve(io::stdin(), io::stdout())
+    };
+    i32::from(ended.is_err())
+}
+
+/// Answers the requests of `input` on `output` until `input` ends; the model is freed on return.
+fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> io::Result<()> {
+    let cancelled = Arc::new(AtomicU32::new(0));
+    let (tx, requests) = mpsc::channel();
+    let flag = Arc::clone(&cancelled);
+    thread::Builder::new()
+        .name("whisper-requests".into())
+        .spawn(move || {
+            let mut input = BufReader::new(input);
+            while let Ok(Some(body)) = read_frame(&mut input) {
+                match Request::from_bytes(&body) {
+                    Ok(Request::Cancel(id)) => flag.store(id, Ordering::Release),
+                    Ok(request) => {
+                        if tx.send(request).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })?;
+    let mut engine: Option<Engine> = None;
+    for request in requests {
+        let reply = match request {
+            Request::Load { path, choice, adv } => {
+                // The old model goes first: two would not fit the memory one needs.
+                engine = None;
+                match Engine::load_with(&path, &choice, &adv) {
+                    Ok(loaded) => {
+                        let info = loaded.info().clone();
+                        engine = Some(loaded);
+                        Reply::Loaded(info)
+                    }
+                    Err(e) => Reply::failed(&e),
+                }
+            }
+            Request::SetAdvanced(adv) => {
+                if let Some(e) = &mut engine {
+                    e.set_advanced(&adv);
+                }
+                continue;
+            }
+            Request::SetTokenTimes(on) => {
+                if let Some(e) = &mut engine {
+                    e.set_token_times(on);
+                }
+                continue;
+            }
+            Request::Transcribe {
+                id,
+                language,
+                prompt,
+                samples,
+            } => match &mut engine {
+                None => Reply::Failed {
+                    kind: FailKind::Other,
+                    message: "no model loaded".into(),
+                },
+                Some(model) => {
+                    // `Cancel` is 'static: the closure owns its handle on the flag.
+                    let flag = Arc::clone(&cancelled);
+                    let stop = move || flag.load(Ordering::Acquire) == id;
+                    // A daemon that went away is seen on the reply that follows.
+                    let mut progress = |percent| {
+                        let _ = write_frame(&mut output, &Reply::Progress(percent).to_bytes());
+                    };
+                    let run = model.transcribe_with(
+                        &samples,
+                        language,
+                        &prompt,
+                        Some(&mut progress),
+                        Some(&stop),
+                    );
+                    match run {
+                        Ok(t) => Reply::Transcript(t),
+                        Err(e) => Reply::failed(&e),
+                    }
+                }
+            },
+            Request::Cancel(_) => continue,
+        };
+        write_frame(&mut output, &reply.to_bytes())?;
+    }
+    Ok(())
+}
+
+// ---- the daemon's side ----
+
+/// Reads replies of `out` on a thread of its own; the last item is the error that ended it.
+fn read_replies(out: impl Read + Send + 'static) -> Result<Receiver<io::Result<Reply>>, Error> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("whisper-replies".into())
+        .spawn(move || {
+            let mut out = BufReader::new(out);
+            loop {
+                let reply = match read_frame(&mut out) {
+                    Ok(Some(body)) => Reply::from_bytes(&body),
+                    Ok(None) => Err(ended()),
+                    Err(e) => Err(e),
+                };
+                let last = reply.is_err();
+                if tx.send(reply).is_err() || last {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| Error::Worker(e.to_string()))?;
+    Ok(rx)
+}
+
+fn worker_error(e: &io::Error) -> Error {
+    Error::Worker(e.to_string())
+}
+
+/// A loaded model in a child process. Dropping it is the unload: the child gets the end of its
+/// input, frees the model and exits; one that stays is killed.
+pub struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    replies: Receiver<io::Result<Reply>>,
+    info: LoadInfo,
+    last_run: u32,
+}
+
+impl Client {
+    /// Loads the model in `child`, a fresh process started with [`CHILD_ARG`] and piped stdin and
+    /// stdout. `child` ends with the error too.
+    ///
+    /// # Errors
+    /// The child's own load failure, or [`Error::Worker`] when it ended or spoke wrongly.
+    pub fn load(
+        mut child: Child,
+        path: &Path,
+        choice: &DeviceChoice,
+        adv: &Advanced,
+    ) -> Result<Self, Error> {
+        let (Some(input), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return Err(Error::Worker("no pipes to the worker".into()));
+        };
+        let replies = read_replies(out);
+        // Built before the first send, so every way out below drops (and so ends) the child.
+        let mut client = Self {
+            child,
+            input: Some(input),
+            replies: replies?,
+            info: LoadInfo {
+                device: None,
+                warning: None,
+            },
+            last_run: 0,
+        };
+        client.send(&Request::Load {
+            path: path.to_owned(),
+            choice: choice.clone(),
+            adv: adv.clone(),
+        })?;
+        match client.replies.recv() {
+            Ok(Ok(Reply::Loaded(info))) => {
+                client.info = info;
+                Ok(client)
+            }
+            Ok(Ok(Reply::Failed { kind, message })) => Err(kind.error(message)),
+            Ok(Ok(_)) => Err(Error::Worker("unexpected reply to Load".into())),
+            Ok(Err(e)) => Err(worker_error(&e)),
+            Err(_) => Err(worker_error(&ended())),
+        }
+    }
+
+    pub fn info(&self) -> &LoadInfo {
+        &self.info
+    }
+
+    /// The child's process id (for tests and logs).
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn send(&mut self, request: &Request<'_>) -> Result<(), Error> {
+        let input = self.input.as_mut().ok_or_else(|| worker_error(&ended()))?;
+        write_frame(input, &request.to_bytes()).map_err(|e| worker_error(&e))
+    }
+
+    /// As [`Engine::set_advanced`]; a dead child shows at the next run.
+    pub fn set_advanced(&mut self, adv: &Advanced) {
+        let _ = self.send(&Request::SetAdvanced(adv.clone()));
+    }
+
+    /// As [`Engine::set_token_times`].
+    pub fn set_token_times(&mut self, on: bool) {
+        let _ = self.send(&Request::SetTokenTimes(on));
+    }
+
+    /// As [`Engine::transcribe_with`]: the child's progress goes to `progress`, and `cancel` is
+    /// polled while it runs; true makes the child stop the run and this answer
+    /// [`Error::Cancelled`].
+    ///
+    /// # Errors
+    /// The run's own failure, or [`Error::Worker`] when the child died or spoke wrongly.
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Language,
+        prompt: &str,
+        progress: &mut dyn FnMut(u8),
+        cancel: Option<&Cancel>,
+    ) -> Result<Transcript, Error> {
+        self.last_run = self.last_run.wrapping_add(1).max(1);
+        let id = self.last_run;
+        self.send(&Request::Transcribe {
+            id,
+            language,
+            prompt: prompt.to_owned(),
+            samples: Cow::Borrowed(samples),
+        })?;
+        let stopped = || cancel.is_some_and(|c| c());
+        let mut asked = false;
+        loop {
+            if !asked && stopped() {
+                asked = true;
+                self.send(&Request::Cancel(id))?;
+            }
+            match self.replies.recv_timeout(POLL) {
+                Ok(Ok(Reply::Progress(percent))) => progress(percent),
+                // As the engine does: a run that ended just as it was stopped is stopped.
+                Ok(Ok(Reply::Transcript(_))) if stopped() => return Err(Error::Cancelled),
+                Ok(Ok(Reply::Transcript(t))) => return Ok(t),
+                Ok(Ok(Reply::Failed { kind, message })) => return Err(kind.error(message)),
+                Ok(Ok(_)) => return Err(Error::Worker("unexpected reply to Transcribe".into())),
+                Ok(Err(e)) => return Err(worker_error(&e)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(worker_error(&ended())),
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let deadline = Instant::now() + EXIT_WAIT;
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The GPU list from `child`, started with [`CHILD_ARG`] and [`LIST_ARG`] and a piped stdout. A
+/// child that says nothing within `wait` is killed.
+///
+/// # Errors
+/// [`Error::Worker`] when the child ended, was too slow or spoke wrongly.
+pub fn read_devices(mut child: Child, wait: Duration) -> Result<Vec<Device>, Error> {
+    let Some(out) = child.stdout.take() else {
+        let _ = child.kill();
+        return Err(Error::Worker("no pipe to the worker".into()));
+    };
+    let reply = read_replies(out).and_then(|rx| match rx.recv_timeout(wait) {
+        Ok(Ok(Reply::Devices(list))) => Ok(list),
+        Ok(Ok(_)) => Err(Error::Worker("unexpected reply to the device list".into())),
+        Ok(Err(e)) => Err(worker_error(&e)),
+        Err(_) => Err(Error::Worker("the device list took too long".into())),
+    });
+    // It exits by itself after its one frame; a slow or wrong one is killed.
+    if reply.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    reply
+}
+
+#[cfg(test)]
+mod tests;

@@ -28,12 +28,15 @@ use oxi_core::strings;
 use oxi_core::text::{Outcome, TextOptions};
 use oxi_core::tuning::{self, SettingsSet};
 use oxi_core::types::Language;
-use oxi_whisper::{Cancel, Engine, LoadInfo, Transcript};
+use oxi_whisper::worker::Client;
+use oxi_whisper::{Cancel, LoadInfo, Transcript};
 
 use super::cmd::{Inbox, TestJob, WhisperCmd};
 use super::io;
 use super::ipc::{Origin, Pushes};
 use crate::pipeline::{self, TextAssets};
+
+mod child;
 
 /// A dictation of at least this long (ms) with fewer characters per second than [`SPARSE_CPS`]
 /// logs a warning: whisper may have dropped most of it (counts only).
@@ -56,7 +59,7 @@ struct Hooks<'a> {
     cancel: Option<&'a Cancel>,
 }
 
-/// One loaded model; [`Engine`] in the daemon, a fake in the tests.
+/// One loaded model; a [`Client`] of the whisper child process in the daemon, a fake in the tests.
 trait Recognizer {
     fn info(&self) -> &LoadInfo;
     /// Takes the per-run engine parameters for the next run.
@@ -101,17 +104,17 @@ fn was_cancelled(e: &anyhow::Error) -> bool {
     )
 }
 
-impl Recognizer for Engine {
+impl Recognizer for Client {
     fn info(&self) -> &LoadInfo {
-        Engine::info(self)
+        Client::info(self)
     }
 
     fn set_advanced(&mut self, adv: &Advanced) {
-        Engine::set_advanced(self, adv);
+        Client::set_advanced(self, adv);
     }
 
     fn set_token_times(&mut self, on: bool) {
-        Engine::set_token_times(self, on);
+        Client::set_token_times(self, on);
     }
 
     fn transcribe(
@@ -121,12 +124,12 @@ impl Recognizer for Engine {
         prompt: &str,
         hooks: Hooks<'_>,
     ) -> anyhow::Result<Transcript> {
-        Ok(Engine::transcribe_with(
+        Ok(Client::transcribe(
             self,
             samples,
             language,
             prompt,
-            Some(hooks.progress),
+            hooks.progress,
             hooks.cancel,
         )?)
     }
@@ -143,9 +146,11 @@ pub fn spawn(
     thread::Builder::new()
         .name("whisper".into())
         .spawn(move || {
+            // The model lives in a child process that ends with the `Client`: the daemon itself
+            // never loads ggml or a GPU driver.
             let load =
-                |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Engine> {
-                    Ok(Engine::load_with(path, choice, adv)?)
+                |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Client> {
+                    Ok(Client::load(child::start_worker()?, path, choice, adv)?)
                 };
             let mut worker = Worker::new(load, inbox, layout, phase);
             while let Some(cmd) = worker.next_cmd(&rx) {
@@ -425,9 +430,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     }
 
     fn unload(&mut self) {
+        // The child exits with its model: its memory, its GPU device and its driver DLLs go.
         self.loaded = None;
-        // The pages the model touched stay resident (about 100 MB) until the system needs them.
-        oxi_platform::os::trim_working_set();
         self.test_loaded = false;
         self.send_backend(NO_BACKEND.into());
         // A pinned CPU fallback still holds for the next load: keep saying so (no
@@ -1050,6 +1054,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         transcript
     }
 }
+
+pub(super) use child::list_devices;
 
 #[cfg(test)]
 mod tests;

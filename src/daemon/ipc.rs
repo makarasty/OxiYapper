@@ -1545,7 +1545,7 @@ impl Host for SystemHost {
         });
         Push::Devices {
             mics,
-            gpus: oxi_whisper::list_devices(),
+            gpus: super::whisper::list_devices(),
         }
     }
 

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use oxi_core::machine::JobId;
 use oxi_core::paths::{BaseDirs, Os, layout};
 use oxi_core::types::Millis;
-use oxi_whisper::Segment;
+use oxi_whisper::{Engine, Segment};
 
 use super::*;
 use crate::daemon::ipc::Origin;
@@ -17,6 +17,39 @@ fn hid(id: &str) -> HistoryId {
     HistoryId::parse(id).unwrap()
 }
 use crate::log::scratch::{fake_model, scratch_dir};
+
+/// The in-process engine, for the one test that runs a real model through the worker (the
+/// daemon itself only ever runs a `Client` of the whisper child).
+impl Recognizer for Engine {
+    fn info(&self) -> &LoadInfo {
+        Engine::info(self)
+    }
+
+    fn set_advanced(&mut self, adv: &Advanced) {
+        Engine::set_advanced(self, adv);
+    }
+
+    fn set_token_times(&mut self, on: bool) {
+        Engine::set_token_times(self, on);
+    }
+
+    fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Language,
+        prompt: &str,
+        hooks: Hooks<'_>,
+    ) -> anyhow::Result<Transcript> {
+        Ok(Engine::transcribe_with(
+            self,
+            samples,
+            language,
+            prompt,
+            Some(hooks.progress),
+            hooks.cancel,
+        )?)
+    }
+}
 
 /// What a fake load was asked for, and what its engine does.
 #[derive(Clone)]

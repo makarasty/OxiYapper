@@ -1,0 +1,272 @@
+use std::io::Cursor;
+
+use oxi_core::config::{Advanced, Auto};
+use oxi_core::types::Language;
+
+use super::*;
+
+fn request(r: &Request<'_>) -> Request<'static> {
+    Request::from_bytes(&r.to_bytes()).unwrap()
+}
+
+fn reply(r: &Reply) -> Reply {
+    Reply::from_bytes(&r.to_bytes()).unwrap()
+}
+
+#[test]
+fn every_request_round_trips() {
+    let adv = Advanced {
+        threads: Auto::Set(6),
+        temperature: Auto::Set(0.2),
+        initial_prompt: "Привет, Claude".into(),
+        ..Advanced::default()
+    };
+    let all = [
+        Request::Load {
+            path: PathBuf::from("models").join("ggml-tiny.bin"),
+            choice: DeviceChoice::Named("Vulkan1".into()),
+            adv: adv.clone(),
+        },
+        Request::Load {
+            path: PathBuf::from("m.bin"),
+            choice: DeviceChoice::Cpu,
+            adv: Advanced::default(),
+        },
+        Request::SetAdvanced(adv),
+        Request::SetTokenTimes(true),
+        Request::Transcribe {
+            id: 7,
+            language: Language::RU,
+            prompt: "слово word".into(),
+            samples: Cow::Owned(vec![0.0, -1.5, f32::MIN_POSITIVE, 0.25]),
+        },
+        Request::Transcribe {
+            id: 8,
+            language: Language::AUTO,
+            prompt: String::new(),
+            samples: Cow::Owned(Vec::new()),
+        },
+        Request::Cancel(9),
+    ];
+    for r in &all {
+        assert_eq!(&request(r), r);
+    }
+}
+
+#[test]
+fn every_reply_round_trips() {
+    let word = |text: &str, t: Option<(u64, u64)>| Word {
+        text: text.into(),
+        p: 0.5,
+        t0: t.map(|t| Millis(t.0)),
+        t1: t.map(|t| Millis(t.1)),
+    };
+    let all = [
+        Reply::Loaded(LoadInfo {
+            device: None,
+            warning: None,
+        }),
+        Reply::Loaded(LoadInfo {
+            device: Some("Vulkan0".into()),
+            warning: Some(EngineWarning::GpuNotFound { name: "X".into() }),
+        }),
+        Reply::Loaded(LoadInfo {
+            device: None,
+            warning: Some(EngineWarning::CpuFallback {
+                reason: "out of memory".into(),
+            }),
+        }),
+        Reply::Progress(100),
+        Reply::Transcript(Transcript::default()),
+        Reply::Transcript(Transcript {
+            segments: vec![
+                Segment {
+                    text: " Привет".into(),
+                    t0: Millis(0),
+                    t1: Millis(1200),
+                    no_speech_prob: 0.01,
+                    words: vec![word(" Привет", Some((0, 900))), word("!", None)],
+                },
+                Segment {
+                    text: String::new(),
+                    t0: Millis(1200),
+                    t1: Millis(2000),
+                    no_speech_prob: 0.9,
+                    words: Vec::new(),
+                },
+            ],
+        }),
+        Reply::Failed {
+            kind: FailKind::OutOfMemory,
+            message: "out of memory".into(),
+        },
+        Reply::Devices(vec![Device {
+            name: "Vulkan0".into(),
+            description: "GPU".into(),
+            uma: true,
+        }]),
+        Reply::Devices(Vec::new()),
+    ];
+    for r in &all {
+        assert_eq!(&reply(r), r);
+    }
+}
+
+#[test]
+fn a_nan_probability_survives_the_wire() {
+    let t = Transcript {
+        segments: vec![Segment {
+            text: "a".into(),
+            t0: Millis(0),
+            t1: Millis(1),
+            no_speech_prob: f32::NAN,
+            words: Vec::new(),
+        }],
+    };
+    let Reply::Transcript(back) = reply(&Reply::Transcript(t)) else {
+        panic!("not a transcript");
+    };
+    assert!(back.segments[0].no_speech_prob.is_nan());
+}
+
+#[test]
+fn error_kinds_map_both_ways() {
+    assert_eq!(FailKind::of(&Error::OutOfMemory), FailKind::OutOfMemory);
+    assert_eq!(FailKind::of(&Error::Cancelled), FailKind::Cancelled);
+    assert_eq!(FailKind::of(&Error::Worker("x".into())), FailKind::Other);
+    assert!(matches!(
+        FailKind::OutOfMemory.error("m".into()),
+        Error::OutOfMemory
+    ));
+    assert!(matches!(
+        FailKind::Cancelled.error("m".into()),
+        Error::Cancelled
+    ));
+    assert!(matches!(FailKind::Other.error("m".into()), Error::Worker(m) if m == "m"));
+    // Through the wire as well: the kind byte, not the text, decides.
+    let failed = Reply::failed(&Error::OutOfMemory);
+    assert_eq!(
+        reply(&failed),
+        Reply::Failed {
+            kind: FailKind::OutOfMemory,
+            message: "out of memory".into()
+        }
+    );
+}
+
+#[test]
+fn a_wrong_body_is_an_error_never_a_panic() {
+    assert!(Request::from_bytes(&[]).is_err());
+    assert!(Request::from_bytes(&[99]).is_err());
+    assert!(Request::from_bytes(&[LOAD, b'{']).is_err());
+    // Samples that are not whole floats, and a language that does not exist.
+    let mut odd = Request::Transcribe {
+        id: 1,
+        language: Language::EN,
+        prompt: String::new(),
+        samples: Cow::Owned(vec![1.0]),
+    }
+    .to_bytes();
+    odd.push(0);
+    assert!(Request::from_bytes(&odd).is_err());
+    assert!(Reply::from_bytes(&[]).is_err());
+    assert!(Reply::from_bytes(&[99]).is_err());
+    // A count that the frame cannot hold.
+    assert!(Reply::from_bytes(&[TRANSCRIPT, 0xff, 0xff, 0xff, 0xff]).is_err());
+    assert!(Reply::from_bytes(&[DEVICES, 0xff, 0xff, 0xff, 0xff]).is_err());
+    // A string that runs past the end.
+    assert!(Reply::from_bytes(&[FAILED, 0, 9, 0, 0, 0, b'a']).is_err());
+}
+
+#[test]
+fn frames_split_the_stream_and_end_it_cleanly() {
+    let mut wire = Vec::new();
+    write_frame(&mut wire, b"one").unwrap();
+    write_frame(&mut wire, b"").unwrap();
+    let mut input = Cursor::new(wire);
+    assert_eq!(read_frame(&mut input).unwrap().unwrap(), b"one");
+    assert_eq!(read_frame(&mut input).unwrap().unwrap(), b"");
+    assert!(read_frame(&mut input).unwrap().is_none());
+}
+
+#[test]
+fn a_cut_or_oversized_frame_is_an_error() {
+    // The body is shorter than its length says.
+    let mut cut = 10_u32.to_le_bytes().to_vec();
+    cut.extend(b"abc");
+    assert!(read_frame(&mut Cursor::new(cut)).is_err());
+    // A length no reply has: nothing is reserved for it.
+    let big = u32::MAX.to_le_bytes();
+    assert!(read_frame(&mut Cursor::new(big)).is_err());
+}
+
+/// A writer whose bytes the test can read after `serve` took it.
+struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `serve` on a stream of frames, with no model: what it answers, in order, until the input ends.
+fn serve_frames(requests: &[Request<'_>]) -> Vec<Reply> {
+    let mut wire = Vec::new();
+    for r in requests {
+        write_frame(&mut wire, &r.to_bytes()).unwrap();
+    }
+    let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+    serve(Cursor::new(wire), Shared(Arc::clone(&out))).unwrap();
+    let bytes = out.lock().unwrap().clone();
+    let mut bytes = Cursor::new(bytes);
+    let mut replies = Vec::new();
+    while let Some(body) = read_frame(&mut bytes).unwrap() {
+        replies.push(Reply::from_bytes(&body).unwrap());
+    }
+    replies
+}
+
+#[test]
+fn serve_without_a_model_fails_the_run_and_goes_on() {
+    let run = |id| Request::Transcribe {
+        id,
+        language: Language::EN,
+        prompt: String::new(),
+        samples: Cow::Owned(vec![0.0; 16]),
+    };
+    let replies = serve_frames(&[
+        Request::SetAdvanced(Advanced::default()),
+        Request::SetTokenTimes(true),
+        Request::Cancel(1),
+        run(1),
+        run(2),
+    ]);
+    let none = Reply::Failed {
+        kind: FailKind::Other,
+        message: "no model loaded".into(),
+    };
+    assert_eq!(replies, [none.clone(), none]);
+}
+
+#[test]
+fn serve_ends_on_a_request_it_cannot_read() {
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &[99]).unwrap();
+    write_frame(
+        &mut wire,
+        &Request::Transcribe {
+            id: 1,
+            language: Language::EN,
+            prompt: String::new(),
+            samples: Cow::Owned(Vec::new()),
+        }
+        .to_bytes(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    serve(Cursor::new(wire), &mut out).unwrap();
+    assert!(out.is_empty(), "nothing after a wrong request");
+}

@@ -4,6 +4,7 @@
 //! One [`Engine`] is one loaded model. Dropping it is the unload.
 
 mod device;
+pub mod worker;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Write;
@@ -43,6 +44,10 @@ pub enum Error {
     /// The caller's cancel flag stopped the run.
     #[error("cancelled")]
     Cancelled,
+    /// The worker child process failed, ended or spoke wrongly ([`worker`]); the text is for the
+    /// log and the tray reason, never dictated text.
+    #[error("{0}")]
+    Worker(String),
 }
 
 /// A cancel check for [`Engine::transcribe_with`].
