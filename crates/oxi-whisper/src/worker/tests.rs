@@ -14,6 +14,22 @@ fn reply(r: &Reply) -> Reply {
 }
 
 #[test]
+fn a_cpu_child_waits_for_its_cancel_and_a_gpu_child_has_a_limit() {
+    let on = |device: Option<&str>| LoadInfo {
+        device: device.map(Into::into),
+        warning: None,
+    };
+    assert_eq!(
+        cancel_wait(None, &on(None)),
+        None,
+        "a slow CPU run is no hang"
+    );
+    assert_eq!(cancel_wait(None, &on(Some("Vulkan0"))), Some(GPU_STOP_WAIT));
+    let given = Some(Duration::from_secs(1));
+    assert_eq!(cancel_wait(given, &on(None)), given);
+}
+
+#[test]
 fn every_request_round_trips() {
     let adv = Advanced {
         threads: Auto::Set(6),
@@ -400,7 +416,7 @@ mod hung {
             &DeviceChoice::Cpu,
             &Advanced::default(),
             SECS,
-            SECS,
+            Some(SECS),
         );
         assert!(matches!(&r, Err(Error::Worker(m)) if m.contains("loading in time")));
         assert!(started.elapsed() < Duration::from_secs(30));
@@ -423,7 +439,7 @@ mod hung {
             &DeviceChoice::Cpu,
             &Advanced::default(),
             Duration::from_secs(60),
-            SECS,
+            Some(SECS),
         )
         .unwrap();
         assert!(client.is_alive());

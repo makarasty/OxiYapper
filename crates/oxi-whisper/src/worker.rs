@@ -57,9 +57,11 @@ const CHUNK: usize = 1 << 16;
 const POLL: Duration = Duration::from_millis(20);
 /// How long a dropped client lets its child end by itself before killing it.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
-/// How long a child may take to answer a Cancel before it counts as hung and is killed: whisper
-/// looks at the abort flag between decode steps, so a live child answers in well under a second.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a child on a GPU may take to answer a Cancel before it counts as hung (a stuck driver)
+/// and is killed. whisper looks at the abort flag only between graph runs, so a run on the CPU
+/// may take minutes to answer on a slow or busy machine (CI saw over 5 s on tiny): a CPU child is
+/// never killed for a slow answer, as the in-process engine was never stopped either.
+const GPU_STOP_WAIT: Duration = Duration::from_secs(30);
 /// A load may take this long, and this long more for each GiB of model: a cold read from a slow
 /// disk and a driver that compiles its shaders both count.
 const LOAD_WAIT: Duration = Duration::from_secs(60);
@@ -727,13 +729,19 @@ pub struct Client {
     last_run: u32,
     /// The child was killed (it did not answer in time): this client runs nothing more.
     dead: bool,
-    /// How long a Cancel may go unanswered.
-    stop_wait: Duration,
+    /// How long a Cancel may go unanswered; `None` waits for the answer however long it takes.
+    stop_wait: Option<Duration>,
 }
 
 /// A recording of `samples` is more than the frame limit holds (the 120-minute cap).
 fn too_long(samples: usize) -> bool {
     samples > MAX_SAMPLES
+}
+
+/// How long a Cancel may go unanswered: `explicit` when given, else [`GPU_STOP_WAIT`] on a GPU
+/// and no limit on the CPU.
+fn cancel_wait(explicit: Option<Duration>, info: &LoadInfo) -> Option<Duration> {
+    explicit.or_else(|| info.device.is_some().then_some(GPU_STOP_WAIT))
 }
 
 /// How long a load of the model file at `path` may take.
@@ -754,18 +762,19 @@ impl Client {
         choice: &DeviceChoice,
         adv: &Advanced,
     ) -> Result<Self, Error> {
-        Self::load_within(child, path, choice, adv, load_wait(path), STOP_WAIT)
+        Self::load_within(child, path, choice, adv, load_wait(path), None)
     }
 
     /// [`Client::load`] with the waits spelled out: `load_wait` for the answer to the load, then
-    /// `stop_wait` for the answer to each Cancel. A child that is silent that long is killed.
+    /// `stop_wait` for the answer to each Cancel (`None`: [`GPU_STOP_WAIT`] when the model runs on
+    /// a GPU, no limit on the CPU). A child that is silent that long is killed.
     fn load_within(
         mut child: Child,
         path: &Path,
         choice: &DeviceChoice,
         adv: &Advanced,
         load_wait: Duration,
-        stop_wait: Duration,
+        stop_wait: Option<Duration>,
     ) -> Result<Self, Error> {
         let (Some(input), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
@@ -792,6 +801,7 @@ impl Client {
         })?;
         match client.replies.recv_timeout(load_wait) {
             Ok(Ok(Reply::Loaded(info))) => {
+                client.stop_wait = cancel_wait(stop_wait, &info);
                 client.info = info;
                 Ok(client)
             }
@@ -848,8 +858,8 @@ impl Client {
     /// polled while it runs; true makes the child stop the run and this answer
     /// [`Error::Cancelled`].
     ///
-    /// A child that does not answer a Cancel within a few seconds is hung (a driver stuck in the
-    /// run): it is killed, the answer is [`Error::Cancelled`], and [`Client::is_alive`] turns
+    /// A GPU child that does not answer a Cancel within [`GPU_STOP_WAIT`] is hung (a driver stuck
+    /// in the run): it is killed, the answer is [`Error::Cancelled`], and [`Client::is_alive`] turns
     /// false. A run longer than the 120-minute cap is refused ([`Error::TooLong`]) before
     /// anything is sent.
     ///
@@ -885,7 +895,7 @@ impl Client {
                     asked = Some(Instant::now());
                     self.send(&Request::Cancel(id))?;
                 }
-                Some(at) if at.elapsed() > self.stop_wait => {
+                Some(at) if self.stop_wait.is_some_and(|wait| at.elapsed() > wait) => {
                     self.kill();
                     return Err(Error::Cancelled);
                 }
