@@ -351,6 +351,7 @@ impl State {
                 self.model = ModelStatus::Loaded;
                 self.model_for = Some(self.cfg.model.clone());
             }
+            Event::ModelDropped => self.model_dropped(&mut fx),
             Event::ModelFailed(_) if self.stale_load() => {
                 // A model no longer selected failed: nothing to tell, the new one may load.
                 self.model = ModelStatus::Unloaded;
@@ -785,6 +786,16 @@ impl State {
         self.model = ModelStatus::Loading;
         self.model_for = Some(self.cfg.model.clone());
         fx.push(Effect::Preload);
+    }
+
+    /// The worker lost the model the machine counted loaded: the next key-down (or the recording in
+    /// hand) loads it.
+    fn model_dropped(&mut self, fx: &mut Effects) {
+        if self.model == ModelStatus::Loaded {
+            self.model = ModelStatus::Unloaded;
+            self.model_for = None;
+            self.preload_for_recording(fx);
+        }
     }
 
     /// After a stale load answer: the recording in progress needs the new model.

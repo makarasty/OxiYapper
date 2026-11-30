@@ -202,6 +202,10 @@ pub enum Event {
     /// model transcribed the job instead.
     ModelFellBack(String),
     ModelLoaded,
+    /// The worker dropped the model it held (a test or word-times run for another model took its
+    /// place, or its process died) while the machine counts it loaded: the next key-down loads
+    /// it while the user speaks, not after the key-up.
+    ModelDropped,
     ModelFailed(ModelFailure),
     /// New settings; applied when the machine is Idle (item 11).
     ConfigChanged(MachineConfig),
