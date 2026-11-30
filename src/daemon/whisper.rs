@@ -457,6 +457,21 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         result
     }
 
+    /// The loaded model went without the machine's order (a test or word-times run of another model
+    /// took its place, its process died): the machine counts it loaded, so a key-down would skip
+    /// the preload and the load would come after the key-up.
+    fn tell_dropped(&self) {
+        let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
+    }
+
+    /// After a test or word-times run: `held` says a dictation model was in memory before it; if
+    /// that place now holds nothing, or only the test's model, the machine is told.
+    fn tell_if_displaced(&self, held: bool) {
+        if held && (self.loaded.is_none() || self.test_loaded) {
+            self.tell_dropped();
+        }
+    }
+
     fn unload(&mut self) {
         // The child exits with its model: its memory, its GPU device and its driver DLLs go.
         self.loaded = None;
@@ -538,6 +553,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         // The existing load and retry paths run on the set's model, then the config comes back.
         // A GPU failure of another model says nothing about the configured one: no CPU pin.
+        let held = self.loaded.is_some() && !self.test_loaded;
         let (active, pin) = (self.cfg.model.clone(), self.cpu_reason.clone());
         self.cfg.model.id.clone_from(&set.model);
         self.cfg.model.language = language;
@@ -554,6 +570,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             self.cpu_reason = pin;
         }
         self.cfg.model = active;
+        self.tell_if_displaced(held);
         outcome
     }
 
@@ -603,6 +620,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// The word-times run of History record `record` (`clip` is its audio): the times go into the
     /// record, and the window gets the words with them, or why it gets none.
     fn words_run(&mut self, run: u32, record: &HistoryId, clip: &[f32], reply: &Pushes) {
+        let held = self.loaded.is_some() && !self.test_loaded;
         // As a test run: a model loaded for it is a test's, dropped after the idle limit (arch-plan
         // 8.3); a model a dictation or a test left loaded keeps what it was.
         if self.loaded_for != Some(self.identity()) {
@@ -620,6 +638,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             self.word_times(clip)
         };
         self.tap = Tap::None;
+        self.tell_if_displaced(held);
         self.last_test = Instant::now();
         let unavailable = |why| WordsResult::Unavailable { why };
         let result = match ran {
@@ -751,6 +770,10 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         if let Some(w) = &warning {
             tracing::warn!("{}", strings::engine_warning(w));
+        }
+        // The named GPU is not in the list the daemon holds: ask a child again at the next call.
+        if matches!(warning, Some(EngineWarning::GpuNotFound { .. })) {
+            child::forget_devices();
         }
         self.cpu_reason = reason;
         self.loaded = Some(engine);
@@ -907,38 +930,55 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// `Ok(None)` is a whisper failure, `Err` no model to run.
     fn recognise(&mut self, samples: &[f32]) -> Result<Option<Transcript>, ModelFailure> {
         self.ensure_loaded(None)?;
-        let transcript = match self.run(samples) {
-            Ok(t) => t,
-            Err(e) if was_cancelled(&e) => {
+        let mut respawned = false;
+        let transcript = loop {
+            let e = match self.run(samples) {
+                Ok(t) => break t,
+                Err(e) => e,
+            };
+            if was_cancelled(&e) {
                 // A worker killed for ignoring the cancel is not kept for the next job.
                 if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
                     self.loaded = None;
+                    self.tell_dropped();
                 }
                 return Ok(None);
             }
             // Not the engine's fault, and nothing was sent: it stays loaded, on its device.
-            Err(e) if was_too_long(&e) => {
+            if was_too_long(&e) {
                 tracing::warn!("recording too long for the speech engine");
                 return Ok(None);
             }
-            Err(e) => {
-                let on_gpu = self
-                    .loaded
-                    .take()
-                    .is_some_and(|engine| engine.info().device.is_some());
-                if !on_gpu {
-                    tracing::warn!("transcription failed: {e:#}");
+            // A child that died or was killed says nothing about the GPU: one fresh child on the
+            // same device runs the job again; only a failure the engine reports itself pins CPU.
+            if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
+                self.loaded = None;
+                if respawned {
+                    tracing::warn!("transcription failed, the worker died again: {e:#}");
+                    self.tell_dropped();
                     return Ok(None);
                 }
-                // ARCHITECTURE 11 item 25: this job again on CPU, then CPU until a config change.
-                tracing::warn!("transcription on the GPU failed ({e:#}), retrying on CPU");
-                self.ensure_loaded(Some(e.to_string()))?;
-                match self.run(samples) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::warn!("transcription failed: {e:#}");
-                        return Ok(None);
-                    }
+                respawned = true;
+                tracing::warn!("the speech engine process died ({e:#}), starting a new one");
+                self.ensure_loaded(None)?;
+                continue;
+            }
+            let on_gpu = self
+                .loaded
+                .take()
+                .is_some_and(|engine| engine.info().device.is_some());
+            if !on_gpu {
+                tracing::warn!("transcription failed: {e:#}");
+                return Ok(None);
+            }
+            // ARCHITECTURE 11 item 25: this job again on CPU, then CPU until a config change.
+            tracing::warn!("transcription on the GPU failed ({e:#}), retrying on CPU");
+            self.ensure_loaded(Some(e.to_string()))?;
+            match self.run(samples) {
+                Ok(t) => break t,
+                Err(e) => {
+                    tracing::warn!("transcription failed: {e:#}");
+                    return Ok(None);
                 }
             }
         };

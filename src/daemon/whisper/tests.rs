@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -83,6 +83,8 @@ struct Script {
     run_too_long: bool,
     /// An engine that is cancelled does not answer in time: it is killed (`alive` false).
     hang_on_cancel: bool,
+    /// How many runs (across engines, in order) end with the engine process dead: the pipe breaks.
+    deaths: Rc<Cell<u32>>,
     /// The samples every fake engine was handed, in order.
     heard: Rc<RefCell<Vec<Vec<f32>>>>,
     /// A dictation starts (this phase leaves Idle) in the middle of every run.
@@ -109,7 +111,8 @@ struct Fake {
     said: &'static str,
     run_too_long: bool,
     hang_on_cancel: bool,
-    /// Killed for not answering a cancel.
+    deaths: Rc<Cell<u32>>,
+    /// Killed for not answering a cancel, or its process died.
     dead: bool,
 }
 
@@ -141,6 +144,11 @@ impl Recognizer for Fake {
         }
         if self.run_too_long {
             return Err(oxi_whisper::Error::TooLong.into());
+        }
+        if self.deaths.get() > 0 {
+            self.deaths.set(self.deaths.get() - 1);
+            self.dead = true;
+            return Err(oxi_whisper::Error::Worker("whisper worker ended".into()).into());
         }
         if self.fail_run && self.gpu {
             anyhow::bail!("device lost");
@@ -178,6 +186,7 @@ impl Script {
             start_fails: false,
             run_too_long: false,
             hang_on_cancel: false,
+            deaths: Rc::default(),
             heard: Rc::default(),
             overtake: Rc::default(),
             said: "hello",
@@ -210,6 +219,7 @@ impl Script {
                 said: s.said,
                 run_too_long: s.run_too_long,
                 hang_on_cancel: s.hang_on_cancel,
+                deaths: s.deaths.clone(),
                 dead: false,
                 info: LoadInfo {
                     device: (!cpu).then(|| "Vulkan0".into()),
@@ -634,6 +644,7 @@ fn delete_model_unloads_what_is_loaded_and_removes_its_files() {
         said: "hello",
         run_too_long: false,
         hang_on_cancel: false,
+        deaths: Rc::default(),
         dead: false,
     });
     w.loaded_for = Some(w.identity());
@@ -1174,6 +1185,7 @@ fn an_engine_killed_for_ignoring_a_cancel_is_not_kept() {
         samples: vec![0.0; 16],
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
     });
+    assert_eq!(event(&rx), Event::ModelDropped, "the machine is told");
     assert_eq!(text(&rx), None);
     assert!(w.loaded.is_none(), "the hung engine is dropped");
     assert!(w.cpu_reason.is_none(), "a cancel is no GPU failure");
@@ -1863,4 +1875,65 @@ fn a_dictation_goes_before_a_timing_run_and_stops_it() {
     // A test is not a timing run: a dictation starting during it does not stop it.
     w.phase.store(Phase::Idle);
     assert!(w.recognise(&clip).unwrap().is_some());
+}
+
+/// The engine process dies in a job (the pipe breaks, `alive` false): that is no GPU verdict. One
+/// fresh engine on the SAME device runs the job again, and nothing is pinned to CPU.
+#[test]
+fn a_dead_engine_process_gets_a_fresh_one_on_the_same_device_not_a_cpu_pin() {
+    let (r, s) = (rig("died"), Script::new());
+    s.deaths.set(1);
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    job(&mut w);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Auto]);
+    assert!(w.cpu_reason.is_none(), "no CPU pin");
+    assert!(w.loaded.as_ref().is_some_and(|e| e.info().device.is_some()));
+}
+
+/// A second death in the same job ends it: no CPU load, no pin, the machine is told the model is
+/// gone, and the next job starts a fresh engine on the device.
+#[test]
+fn an_engine_that_dies_twice_ends_the_job_without_a_cpu_pin() {
+    let (r, s) = (rig("diedtwice"), Script::new());
+    s.deaths.set(2);
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    job(&mut w);
+    assert_eq!(event(&rx), Event::ModelDropped);
+    assert_eq!(text(&rx), None);
+    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Auto]);
+    assert!(w.cpu_reason.is_none(), "no CPU pin");
+    assert!(w.loaded.is_none());
+    job(&mut w);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(s.calls()[2], DeviceChoice::Auto, "still the GPU");
+}
+
+/// A recognition test of another model takes the dictation model's place and leaves the machine
+/// counting it loaded: it is told, so the next key-down preloads (before the key-up) instead of
+/// the job loading after it. A test of the loaded model itself takes nothing.
+#[test]
+fn a_test_that_displaces_the_dictation_model_tells_the_machine() {
+    let (r, s) = (rig("displace"), Script::new());
+    let (mut w, rx) = worker(&s, &r);
+    let pushes = Pushes::default();
+    let (_, replies) = pushes.claim(1);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Cpu)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    // The loaded model's own test: nothing leaves memory, nothing is said.
+    w.handle(test_job(&pushes, "custom"));
+    assert!(matches!(outcome(&replies), TestOutcome::Heard { .. }));
+    assert_eq!(next(&rx).map(|_| ()), None, "nothing dropped, nothing said");
+    // Another model ("tiny", not on disk) empties the place the dictation model held.
+    w.handle(test_job(&pushes, "tiny"));
+    assert!(matches!(outcome(&replies), TestOutcome::Failed { .. }));
+    assert!(w.loaded.is_none());
+    assert_eq!(event(&rx), Event::ModelDropped);
 }
