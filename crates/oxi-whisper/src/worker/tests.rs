@@ -270,3 +270,186 @@ fn serve_ends_on_a_request_it_cannot_read() {
     serve(Cursor::new(wire), &mut out).unwrap();
     assert!(out.is_empty(), "nothing after a wrong request");
 }
+
+#[test]
+fn a_transcribe_goes_out_in_pieces_and_reads_back_into_one_buffer() {
+    // More than one piece of CHUNK / 4 samples.
+    let samples: Vec<f32> = (0..CHUNK / 4 * 3 + 5).map(|i| i as f32 * 0.5).collect();
+    let r = Request::Transcribe {
+        id: 3,
+        language: Language::RU,
+        prompt: "слово".into(),
+        samples: Cow::Borrowed(&samples),
+    };
+    let mut streamed = Vec::new();
+    r.write_to(&mut streamed).unwrap();
+    let mut whole = Vec::new();
+    write_frame(&mut whole, &r.to_bytes()).unwrap();
+    assert_eq!(streamed, whole, "the same bytes as the one-buffer frame");
+    let back = read_request(&mut Cursor::new(streamed)).unwrap().unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn the_frame_limit_follows_the_recording_cap() {
+    assert_eq!(MAX_SAMPLES, 7200 * 16_000, "120 minutes at 16 kHz");
+    const { assert!(MAX_FRAME >= MAX_SAMPLES * 4) };
+    assert!(!too_long(MAX_SAMPLES));
+    assert!(too_long(MAX_SAMPLES + 1));
+    // A frame of the cap's size is taken by the reader, one byte over it is not.
+    let head = |len: usize| u32::try_from(len).unwrap().to_le_bytes();
+    assert_eq!(
+        read_len(&mut Cursor::new(head(MAX_FRAME)), MAX_FRAME).unwrap(),
+        Some(MAX_FRAME)
+    );
+    assert!(read_len(&mut Cursor::new(head(MAX_FRAME + 1)), MAX_FRAME).is_err());
+    assert!(read_request(&mut Cursor::new(head(MAX_FRAME + 1))).is_err());
+}
+
+#[test]
+fn a_process_that_cannot_start_is_told_from_no_memory() {
+    // ERROR_COMMITMENT_LIMIT and ERROR_NOT_ENOUGH_MEMORY are memory; access denied is not.
+    for code in [1455, 8, 14] {
+        let e = start_error(&io::Error::from_raw_os_error(code));
+        assert!(matches!(e, Error::OutOfMemory), "{code}: {e:?}");
+    }
+    assert!(matches!(
+        start_error(&io::Error::from(io::ErrorKind::OutOfMemory)),
+        Error::OutOfMemory
+    ));
+    let denied = start_error(&io::Error::from_raw_os_error(5));
+    assert!(
+        matches!(&denied, Error::Start(m) if !m.is_empty()),
+        "{denied:?}"
+    );
+    assert!(
+        denied
+            .to_string()
+            .starts_with("the speech engine process could not start")
+    );
+}
+
+#[test]
+fn a_failure_keeps_the_whisper_cause_in_its_message() {
+    let e = Error::Run(whisper_rs::WhisperError::FailedToEncode);
+    let cause = std::error::Error::source(&e).unwrap().to_string();
+    assert_ne!(cause, "");
+    let Reply::Failed { kind, message } = Reply::failed(&e) else {
+        panic!("not a failure");
+    };
+    assert_eq!(kind, FailKind::Other);
+    assert_eq!(message, format!("{e}: {cause}"));
+    // And it survives the wire.
+    let back = reply(&Reply::failed(&e));
+    assert!(matches!(back, Reply::Failed { message: m, .. } if m.ends_with(&cause)));
+}
+
+/// Stand-ins for a hung worker: a PowerShell that writes some bytes to its stdout, then sleeps.
+#[cfg(windows)]
+mod hung {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// A process that writes `bytes` to stdout and then does nothing for a minute.
+    fn stand_in(bytes: &[u8]) -> Child {
+        let list: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        let script = if bytes.is_empty() {
+            "Start-Sleep 60".to_owned()
+        } else {
+            format!(
+                "$o=[Console]::OpenStandardOutput(); $b=[byte[]]({}); $o.Write($b,0,$b.Length); \
+             $o.Flush(); Start-Sleep 60",
+                list.join(",")
+            )
+        };
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn running(pid: u32) -> bool {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    }
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_frame(&mut out, body).unwrap();
+        out
+    }
+
+    const SECS: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_load_that_is_never_answered_ends_with_the_child_killed() {
+        let child = stand_in(&[]);
+        let pid = child.id();
+        let started = Instant::now();
+        let r = Client::load_within(
+            child,
+            Path::new("m.bin"),
+            &DeviceChoice::Cpu,
+            &Advanced::default(),
+            SECS,
+            SECS,
+        );
+        assert!(matches!(&r, Err(Error::Worker(m)) if m.contains("loading in time")));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!running(pid), "the silent child is killed");
+    }
+
+    #[test]
+    fn a_child_that_ignores_a_cancel_is_killed_and_the_run_is_cancelled() {
+        let child = stand_in(&frame(
+            &Reply::Loaded(LoadInfo {
+                device: None,
+                warning: None,
+            })
+            .to_bytes(),
+        ));
+        let pid = child.id();
+        let mut client = Client::load_within(
+            child,
+            Path::new("m.bin"),
+            &DeviceChoice::Cpu,
+            &Advanced::default(),
+            Duration::from_secs(60),
+            SECS,
+        )
+        .unwrap();
+        assert!(client.is_alive());
+        let started = Instant::now();
+        let stop = || true;
+        let out = client.transcribe(&[0.0; 16], Language::EN, "", &mut |_| {}, Some(&stop));
+        assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(!client.is_alive());
+        assert!(!running(pid), "the hung child is killed");
+        let again = client.transcribe(&[0.0; 16], Language::EN, "", &mut |_| {}, None);
+        assert!(
+            matches!(again, Err(Error::Worker(_))),
+            "a dead client runs nothing"
+        );
+    }
+
+    #[test]
+    fn the_device_list_child_is_killed_after_its_frame_not_waited_for() {
+        let child = stand_in(&frame(&Reply::Devices(Vec::new()).to_bytes()));
+        let pid = child.id();
+        let started = Instant::now();
+        let list = read_devices(child, Duration::from_secs(60)).unwrap();
+        assert_eq!(list.len(), 0);
+        // The child sleeps a minute after its frame, as a hung teardown would.
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!running(pid));
+    }
+}

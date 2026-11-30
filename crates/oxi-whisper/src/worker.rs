@@ -30,7 +30,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oxi_core::config::Advanced;
+use oxi_core::audio::SAMPLE_RATE;
+use oxi_core::config::{Advanced, Audio};
 use oxi_core::device::{Device, DeviceChoice};
 use oxi_core::machine::EngineWarning;
 use oxi_core::types::{Language, Millis};
@@ -42,12 +43,27 @@ pub const CHILD_ARG: &str = "--whisper-child";
 /// With [`CHILD_ARG`]: print the GPU list and exit.
 pub const LIST_ARG: &str = "--list-devices";
 
-/// The longest frame taken: two hours of 16 kHz f32 is 460 MB.
-const MAX_FRAME: usize = 1 << 29;
+/// Samples of the longest recording the app takes ([`Audio::MAX_SECONDS_CAP`], 120 minutes).
+const MAX_SAMPLES: usize = Audio::MAX_SECONDS_CAP as usize * SAMPLE_RATE as usize;
+/// The longest request frame: the samples as f32 (460.8 MB for 120 minutes) and room for the
+/// language and the prompt. A longer run is refused by the client before anything is sent
+/// ([`Error::TooLong`]); the config clamps `audio.max_seconds` to the cap.
+const MAX_FRAME: usize = MAX_SAMPLES * 4 + (1 << 20);
+/// The longest reply frame: a transcript of two hours is a few hundred KB.
+const MAX_REPLY: usize = 64 << 20;
+/// Bytes of samples written or read at a time.
+const CHUNK: usize = 1 << 16;
 /// How often a run in hand looks at its cancel check.
 const POLL: Duration = Duration::from_millis(20);
 /// How long a dropped client lets its child end by itself before killing it.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// How long a child may take to answer a Cancel before it counts as hung and is killed: whisper
+/// looks at the abort flag between decode steps, so a live child answers in well under a second.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+/// A load may take this long, and this long more for each GiB of model: a cold read from a slow
+/// disk and a driver that compiles its shaders both count.
+const LOAD_WAIT: Duration = Duration::from_secs(60);
+const LOAD_WAIT_PER_GIB: Duration = Duration::from_secs(20);
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
@@ -66,8 +82,8 @@ fn write_frame(out: &mut impl Write, body: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-/// The next frame body; `None` when the stream ended between frames.
-fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+/// The length of the next frame; `None` when the stream ended between frames.
+fn read_len(input: &mut impl Read, max: usize) -> io::Result<Option<usize>> {
     let mut head = [0_u8; 4];
     match input.read_exact(&mut head) {
         Ok(()) => {}
@@ -75,9 +91,17 @@ fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(head) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(invalid("frame too long"));
     }
+    Ok(Some(len))
+}
+
+/// The next reply frame body; `None` when the stream ended between frames.
+fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let Some(len) = read_len(input, MAX_REPLY)? else {
+        return Ok(None);
+    };
     // Read what comes, not `vec![0; len]`: a wrong length reserves nothing.
     let mut body = Vec::new();
     input.take(len as u64).read_to_end(&mut body)?;
@@ -86,6 +110,22 @@ fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     } else {
         Err(ended())
     }
+}
+
+fn get<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut a = [0; N];
+    input.read_exact(&mut a)?;
+    Ok(a)
+}
+
+fn get_str(input: &mut impl Read) -> io::Result<String> {
+    let n = u32::from_le_bytes(get(input)?) as usize;
+    let mut s = Vec::new();
+    input.take(n as u64).read_to_end(&mut s)?;
+    if s.len() != n {
+        return Err(ended());
+    }
+    String::from_utf8(s).map_err(|_| invalid("not utf-8"))
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -199,7 +239,43 @@ const SET_TOKEN_TIMES: u8 = 3;
 const TRANSCRIBE: u8 = 4;
 const CANCEL: u8 = 5;
 
+/// The start of a Transcribe body: the tag, the run id, the language and the prompt. The samples
+/// follow it to the end of the frame.
+fn transcribe_head(id: u32, language: Language, prompt: &str) -> Vec<u8> {
+    let mut out = vec![TRANSCRIBE];
+    out.extend_from_slice(&id.to_le_bytes());
+    put_str(&mut out, language.as_str());
+    put_str(&mut out, prompt);
+    out
+}
+
 impl Request<'_> {
+    /// The whole frame to `out`. A Transcribe goes out in pieces, straight from the caller's
+    /// samples: no second copy of a recording (460.8 MB at 120 minutes) is made to send it.
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        let Self::Transcribe {
+            id,
+            language,
+            prompt,
+            samples,
+        } = self
+        else {
+            return write_frame(out, &self.to_bytes());
+        };
+        let head = transcribe_head(*id, *language, prompt);
+        let len =
+            u32::try_from(head.len() + samples.len() * 4).map_err(|_| invalid("frame too long"))?;
+        out.write_all(&len.to_le_bytes())?;
+        out.write_all(&head)?;
+        let mut piece = Vec::with_capacity(CHUNK);
+        for part in samples.chunks(CHUNK / 4) {
+            piece.clear();
+            piece.extend(part.iter().flat_map(|s| s.to_le_bytes()));
+            out.write_all(&piece)?;
+        }
+        out.flush()
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
@@ -221,10 +297,7 @@ impl Request<'_> {
                 samples,
             } => {
                 out.reserve(samples.len() * 4 + prompt.len() + 32);
-                out.push(TRANSCRIBE);
-                out.extend_from_slice(&id.to_le_bytes());
-                put_str(&mut out, language.as_str());
-                put_str(&mut out, prompt);
+                out.extend(transcribe_head(*id, *language, prompt));
                 for s in samples.iter() {
                     out.extend_from_slice(&s.to_le_bytes());
                 }
@@ -237,36 +310,76 @@ impl Request<'_> {
         out
     }
 
+    #[cfg(test)]
     fn from_bytes(body: &[u8]) -> io::Result<Request<'static>> {
-        let mut c = Cur(body);
-        let bad_json = |_| invalid("bad json");
-        Ok(match c.u8()? {
-            LOAD => {
-                let (path, choice, adv) = serde_json::from_slice(c.0).map_err(bad_json)?;
-                Request::Load { path, choice, adv }
-            }
-            SET_ADVANCED => Request::SetAdvanced(serde_json::from_slice(c.0).map_err(bad_json)?),
-            SET_TOKEN_TIMES => Request::SetTokenTimes(c.u8()? != 0),
-            TRANSCRIBE => {
-                let id = c.u32()?;
-                let language = c.str()?.parse().map_err(|_| invalid("unknown language"))?;
-                let prompt = c.str()?;
-                let (floats, rest) = c.0.as_chunks::<4>();
-                if !rest.is_empty() {
-                    return Err(invalid("samples are not whole floats"));
-                }
-                let samples = floats.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                Request::Transcribe {
-                    id,
-                    language,
-                    prompt,
-                    samples: Cow::Owned(samples),
-                }
-            }
-            CANCEL => Request::Cancel(c.u32()?),
-            _ => return Err(invalid("unknown request")),
-        })
+        decode_request(&mut &*body, body.len())
     }
+}
+
+/// The next request; `None` when the stream ended between frames.
+fn read_request(input: &mut impl Read) -> io::Result<Option<Request<'static>>> {
+    match read_len(input, MAX_FRAME)? {
+        Some(len) => decode_request(input, len).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The request in the next `len` bytes of `input`. The samples of a Transcribe are read into the
+/// one `Vec<f32>` that the run uses, a piece at a time: never a second copy of the frame.
+fn decode_request(input: &mut impl Read, len: usize) -> io::Result<Request<'static>> {
+    let mut input = input.take(len as u64);
+    let tag = get::<1>(&mut input)?[0];
+    if tag == TRANSCRIBE {
+        let id = u32::from_le_bytes(get(&mut input)?);
+        let language = get_str(&mut input)?
+            .parse()
+            .map_err(|_| invalid("unknown language"))?;
+        let prompt = get_str(&mut input)?;
+        let mut left = usize::try_from(input.limit()).map_err(|_| invalid("frame too long"))?;
+        if !left.is_multiple_of(4) {
+            return Err(invalid("samples are not whole floats"));
+        }
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(left / 4)
+            .map_err(|_| invalid("no room for the samples"))?;
+        let mut piece = vec![0_u8; left.min(CHUNK)];
+        while left > 0 {
+            let n = left.min(piece.len());
+            input.read_exact(&mut piece[..n])?;
+            samples.extend(
+                piece[..n]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
+            );
+            left -= n;
+        }
+        return Ok(Request::Transcribe {
+            id,
+            language,
+            prompt,
+            samples: Cow::Owned(samples),
+        });
+    }
+    let mut rest = Vec::new();
+    input.read_to_end(&mut rest)?;
+    if rest.len() + 1 != len {
+        return Err(ended());
+    }
+    let mut c = Cur(&rest);
+    let bad_json = |_| invalid("bad json");
+    Ok(match tag {
+        LOAD => {
+            let (path, choice, adv) = serde_json::from_slice(c.0).map_err(bad_json)?;
+            Request::Load { path, choice, adv }
+        }
+        SET_ADVANCED => Request::SetAdvanced(serde_json::from_slice(c.0).map_err(bad_json)?),
+        SET_TOKEN_TIMES => Request::SetTokenTimes(c.u8()? != 0),
+        CANCEL => Request::Cancel(c.u32()?),
+        _ => return Err(invalid("unknown request")),
+    })
 }
 
 // ---- replies ----
@@ -323,7 +436,7 @@ impl Reply {
     fn failed(e: &Error) -> Self {
         Self::Failed {
             kind: FailKind::of(e),
-            message: e.to_string(),
+            message: chain(e),
         }
     }
 
@@ -471,15 +584,14 @@ fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> io::Resul
         .name("whisper-requests".into())
         .spawn(move || {
             let mut input = BufReader::new(input);
-            while let Ok(Some(body)) = read_frame(&mut input) {
-                match Request::from_bytes(&body) {
-                    Ok(Request::Cancel(id)) => flag.store(id, Ordering::Release),
-                    Ok(request) => {
+            while let Ok(Some(request)) = read_request(&mut input) {
+                match request {
+                    Request::Cancel(id) => flag.store(id, Ordering::Release),
+                    request => {
                         if tx.send(request).is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
                 }
             }
         })?;
@@ -573,6 +685,34 @@ fn read_replies(out: impl Read + Send + 'static) -> Result<Receiver<io::Result<R
     Ok(rx)
 }
 
+/// `e` and every cause under it, `": "` apart: `Display` of a `thiserror` error alone drops the
+/// whisper message that says why. Never holds dictated text.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    text
+}
+
+/// The error of a worker process that could not be started: no memory for it (the commit limit,
+/// the address space), or anything else the OS says (a policy that blocks it).
+#[must_use]
+pub fn start_error(e: &io::Error) -> Error {
+    // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_COMMITMENT_LIMIT
+    const NO_MEMORY: [i32; 3] = [8, 14, 1455];
+    if e.kind() == io::ErrorKind::OutOfMemory
+        || e.raw_os_error().is_some_and(|c| NO_MEMORY.contains(&c))
+    {
+        Error::OutOfMemory
+    } else {
+        Error::Start(e.to_string())
+    }
+}
+
 fn worker_error(e: &io::Error) -> Error {
     Error::Worker(e.to_string())
 }
@@ -585,6 +725,21 @@ pub struct Client {
     replies: Receiver<io::Result<Reply>>,
     info: LoadInfo,
     last_run: u32,
+    /// The child was killed (it did not answer in time): this client runs nothing more.
+    dead: bool,
+    /// How long a Cancel may go unanswered.
+    stop_wait: Duration,
+}
+
+/// A recording of `samples` is more than the frame limit holds (the 120-minute cap).
+fn too_long(samples: usize) -> bool {
+    samples > MAX_SAMPLES
+}
+
+/// How long a load of the model file at `path` may take.
+fn load_wait(path: &Path) -> Duration {
+    let gib = std::fs::metadata(path).map_or(0, |m| m.len() >> 30);
+    LOAD_WAIT + LOAD_WAIT_PER_GIB * u32::try_from(gib).unwrap_or(u32::MAX)
 }
 
 impl Client {
@@ -594,10 +749,23 @@ impl Client {
     /// # Errors
     /// The child's own load failure, or [`Error::Worker`] when it ended or spoke wrongly.
     pub fn load(
+        child: Child,
+        path: &Path,
+        choice: &DeviceChoice,
+        adv: &Advanced,
+    ) -> Result<Self, Error> {
+        Self::load_within(child, path, choice, adv, load_wait(path), STOP_WAIT)
+    }
+
+    /// [`Client::load`] with the waits spelled out: `load_wait` for the answer to the load, then
+    /// `stop_wait` for the answer to each Cancel. A child that is silent that long is killed.
+    fn load_within(
         mut child: Child,
         path: &Path,
         choice: &DeviceChoice,
         adv: &Advanced,
+        load_wait: Duration,
+        stop_wait: Duration,
     ) -> Result<Self, Error> {
         let (Some(input), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
@@ -614,13 +782,15 @@ impl Client {
                 warning: None,
             },
             last_run: 0,
+            dead: false,
+            stop_wait,
         };
         client.send(&Request::Load {
             path: path.to_owned(),
             choice: choice.clone(),
             adv: adv.clone(),
         })?;
-        match client.replies.recv() {
+        match client.replies.recv_timeout(load_wait) {
             Ok(Ok(Reply::Loaded(info))) => {
                 client.info = info;
                 Ok(client)
@@ -628,12 +798,30 @@ impl Client {
             Ok(Ok(Reply::Failed { kind, message })) => Err(kind.error(message)),
             Ok(Ok(_)) => Err(Error::Worker("unexpected reply to Load".into())),
             Ok(Err(e)) => Err(worker_error(&e)),
-            Err(_) => Err(worker_error(&ended())),
+            Err(RecvTimeoutError::Timeout) => {
+                client.kill();
+                Err(Error::Worker(
+                    "the speech engine did not finish loading in time".into(),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(worker_error(&ended())),
         }
     }
 
     pub fn info(&self) -> &LoadInfo {
         &self.info
+    }
+
+    /// False once the child was killed for not answering; such a client is to be dropped.
+    pub fn is_alive(&self) -> bool {
+        !self.dead
+    }
+
+    fn kill(&mut self) {
+        self.dead = true;
+        drop(self.input.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// The child's process id (for tests and logs).
@@ -643,7 +831,7 @@ impl Client {
 
     fn send(&mut self, request: &Request<'_>) -> Result<(), Error> {
         let input = self.input.as_mut().ok_or_else(|| worker_error(&ended()))?;
-        write_frame(input, &request.to_bytes()).map_err(|e| worker_error(&e))
+        request.write_to(input).map_err(|e| worker_error(&e))
     }
 
     /// As [`Engine::set_advanced`]; a dead child shows at the next run.
@@ -660,6 +848,11 @@ impl Client {
     /// polled while it runs; true makes the child stop the run and this answer
     /// [`Error::Cancelled`].
     ///
+    /// A child that does not answer a Cancel within a few seconds is hung (a driver stuck in the
+    /// run): it is killed, the answer is [`Error::Cancelled`], and [`Client::is_alive`] turns
+    /// false. A run longer than the 120-minute cap is refused ([`Error::TooLong`]) before
+    /// anything is sent.
+    ///
     /// # Errors
     /// The run's own failure, or [`Error::Worker`] when the child died or spoke wrongly.
     pub fn transcribe(
@@ -670,6 +863,12 @@ impl Client {
         progress: &mut dyn FnMut(u8),
         cancel: Option<&Cancel>,
     ) -> Result<Transcript, Error> {
+        if self.dead {
+            return Err(worker_error(&ended()));
+        }
+        if too_long(samples.len()) {
+            return Err(Error::TooLong);
+        }
         self.last_run = self.last_run.wrapping_add(1).max(1);
         let id = self.last_run;
         self.send(&Request::Transcribe {
@@ -679,11 +878,18 @@ impl Client {
             samples: Cow::Borrowed(samples),
         })?;
         let stopped = || cancel.is_some_and(|c| c());
-        let mut asked = false;
+        let mut asked: Option<Instant> = None;
         loop {
-            if !asked && stopped() {
-                asked = true;
-                self.send(&Request::Cancel(id))?;
+            match asked {
+                None if stopped() => {
+                    asked = Some(Instant::now());
+                    self.send(&Request::Cancel(id))?;
+                }
+                Some(at) if at.elapsed() > self.stop_wait => {
+                    self.kill();
+                    return Err(Error::Cancelled);
+                }
+                _ => {}
             }
             match self.replies.recv_timeout(POLL) {
                 Ok(Ok(Reply::Progress(percent))) => progress(percent),
@@ -731,10 +937,9 @@ pub fn read_devices(mut child: Child, wait: Duration) -> Result<Vec<Device>, Err
         Ok(Err(e)) => Err(worker_error(&e)),
         Err(_) => Err(Error::Worker("the device list took too long".into())),
     });
-    // It exits by itself after its one frame; a slow or wrong one is killed.
-    if reply.is_err() {
-        let _ = child.kill();
-    }
+    // Killed in every case, after its one frame as well: ggml-vulkan's teardown at exit can
+    // hang, and nothing is left to wait for.
+    let _ = child.kill();
     let _ = child.wait();
     reply
 }

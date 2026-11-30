@@ -1044,6 +1044,7 @@ fn model_notice(why: ModelFailure) -> Notice {
         ModelFailure::Missing => Notice::NoModel,
         ModelFailure::Bad => Notice::ModelBad,
         ModelFailure::OutOfMemory => Notice::OutOfMemory,
+        ModelFailure::EngineStart => Notice::EngineStart,
     }
 }
 
@@ -1058,6 +1059,7 @@ mod tests {
         assert_eq!(model_notice(ModelFailure::Missing), Notice::NoModel);
         assert_eq!(model_notice(ModelFailure::Bad), Notice::ModelBad);
         assert_eq!(model_notice(ModelFailure::OutOfMemory), Notice::OutOfMemory);
+        assert_eq!(model_notice(ModelFailure::EngineStart), Notice::EngineStart);
     }
 
     /// Every two-job state: `phase()` is the rule before the hold gap (oracle below), except a

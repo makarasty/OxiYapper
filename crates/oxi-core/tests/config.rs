@@ -1,5 +1,5 @@
 use oxi_core::config::{
-    AppLanguage, CURRENT_VERSION, Config, ConfigError, ConfigFile, MIGRATIONS, Migration,
+    AppLanguage, Audio, CURRENT_VERSION, Config, ConfigError, ConfigFile, MIGRATIONS, Migration,
     OverlayPosition, PasteMode, PasteRule, Theme,
 };
 use oxi_core::machine::Mode;
@@ -796,4 +796,23 @@ fn v2_history_off_stays_off_and_round_trips() {
 fn a_newer_file_with_history_off_is_not_migrated() {
     let file = ConfigFile::parse("version = 99\n[history]\nenabled = false\n").unwrap();
     assert!(file.read_only && !file.config.history.enabled && !file.history_turned_on);
+}
+
+/// A hand-edited `max_seconds` above the 120-minute cap would make a recording longer than the
+/// whisper worker's frame holds: it is put down to the cap at load, with a warning.
+#[test]
+fn max_seconds_above_the_cap_is_clamped_with_a_warning() {
+    let cap = Audio::MAX_SECONDS_CAP;
+    assert_eq!(cap, 7200);
+    for (text, want, warned) in [
+        ("3600", 3600, false),
+        ("7200", 7200, false),
+        ("7201", 7200, true),
+        ("9000", 7200, true),
+        ("4294967295", 7200, true),
+    ] {
+        let file = ConfigFile::parse(&format!("[audio]\nmax_seconds = {text}\n")).unwrap();
+        assert_eq!(file.config.audio.max_seconds, want, "{text}");
+        assert_eq!(file.warnings.len(), usize::from(warned), "{text}");
+    }
 }

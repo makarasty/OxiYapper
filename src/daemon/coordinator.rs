@@ -523,7 +523,10 @@ impl<H: ChordHook> Coordinator<H> {
         }
         if event == Event::ModelLoaded {
             self.clear_failed(|n, _| {
-                matches!(n, Notice::NoModel | Notice::ModelBad | Notice::OutOfMemory)
+                matches!(
+                    n,
+                    Notice::NoModel | Notice::ModelBad | Notice::OutOfMemory | Notice::EngineStart
+                )
             });
         }
         self.feed(event, now);

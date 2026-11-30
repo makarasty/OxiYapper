@@ -43,6 +43,7 @@ mod tests {
             Notice::NoModel
             | Notice::ModelBad
             | Notice::OutOfMemory
+            | Notice::EngineStart
             | Notice::DeviceLost
             | Notice::CaptureFailed
             | Notice::NoMicrophone

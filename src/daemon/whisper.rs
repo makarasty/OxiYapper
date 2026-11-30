@@ -62,6 +62,10 @@ struct Hooks<'a> {
 /// One loaded model; a [`Client`] of the whisper child process in the daemon, a fake in the tests.
 trait Recognizer {
     fn info(&self) -> &LoadInfo;
+    /// False once the engine was killed for not answering (a hung worker): it is to be dropped.
+    fn alive(&self) -> bool {
+        true
+    }
     /// Takes the per-run engine parameters for the next run.
     fn set_advanced(&mut self, _: &Advanced) {}
     /// Makes the next runs give word times (whisper's token timestamps), or stops that.
@@ -89,12 +93,30 @@ enum Tap {
     },
 }
 
-/// The failure a failed model load is: memory, or a model that cannot be used.
+/// The failure a failed model load is: memory, an engine process that would not start, or a
+/// model that cannot be used.
 fn load_failure(e: &anyhow::Error) -> ModelFailure {
     match e.downcast_ref::<oxi_whisper::Error>() {
         Some(oxi_whisper::Error::OutOfMemory) => ModelFailure::OutOfMemory,
+        Some(oxi_whisper::Error::Start(_)) => ModelFailure::EngineStart,
         _ => ModelFailure::Bad,
     }
+}
+
+/// The worker process could not be started: not a GPU failure, so no CPU retry and no pin.
+fn start_failed(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<oxi_whisper::Error>(),
+        Some(oxi_whisper::Error::Start(_))
+    )
+}
+
+/// The recording is longer than the worker takes; the worker was not touched.
+fn was_too_long(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<oxi_whisper::Error>(),
+        Some(oxi_whisper::Error::TooLong)
+    )
 }
 
 fn was_cancelled(e: &anyhow::Error) -> bool {
@@ -107,6 +129,10 @@ fn was_cancelled(e: &anyhow::Error) -> bool {
 impl Recognizer for Client {
     fn info(&self) -> &LoadInfo {
         Client::info(self)
+    }
+
+    fn alive(&self) -> bool {
+        Client::is_alive(self)
     }
 
     fn set_advanced(&mut self, adv: &Advanced) {
@@ -150,7 +176,9 @@ pub fn spawn(
             // never loads ggml or a GPU driver.
             let load =
                 |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Client> {
-                    Ok(Client::load(child::start_worker()?, path, choice, adv)?)
+                    let child =
+                        child::start_worker().map_err(|e| oxi_whisper::worker::start_error(&e))?;
+                    Ok(Client::load(child, path, choice, adv)?)
                 };
             let mut worker = Worker::new(load, inbox, layout, phase);
             while let Some(cmd) = worker.next_cmd(&rx) {
@@ -534,7 +562,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             why: match failure {
                 ModelFailure::Missing => TestFailure::ModelMissing,
                 ModelFailure::Bad => TestFailure::ModelBad,
-                ModelFailure::OutOfMemory => TestFailure::Failed,
+                ModelFailure::OutOfMemory | ModelFailure::EngineStart => TestFailure::Failed,
             },
         };
         if let Err(failure) = self.ensure_loaded(None) {
@@ -656,7 +684,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             Ok(Err(failure)) | Err(failure) => Err(match failure {
                 ModelFailure::Missing => TestFailure::ModelMissing,
                 ModelFailure::Bad => TestFailure::ModelBad,
-                ModelFailure::OutOfMemory => TestFailure::Failed,
+                ModelFailure::OutOfMemory | ModelFailure::EngineStart => TestFailure::Failed,
             }),
         }
     }
@@ -693,7 +721,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         let adv = self.cfg.model.advanced.clone();
         let engine = match (self.load)(&model.path, &choice, &adv) {
             Ok(engine) => engine,
-            Err(e) if choice != DeviceChoice::Cpu => {
+            Err(e) if choice != DeviceChoice::Cpu && !start_failed(&e) => {
                 tracing::warn!("model load on the GPU failed ({e:#}), retrying on CPU");
                 reason = Some(e.to_string());
                 (self.load)(&model.path, &DeviceChoice::Cpu, &adv).map_err(|e| {
@@ -881,7 +909,18 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         self.ensure_loaded(None)?;
         let transcript = match self.run(samples) {
             Ok(t) => t,
-            Err(e) if was_cancelled(&e) => return Ok(None),
+            Err(e) if was_cancelled(&e) => {
+                // A worker killed for ignoring the cancel is not kept for the next job.
+                if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
+                    self.loaded = None;
+                }
+                return Ok(None);
+            }
+            // Not the engine's fault, and nothing was sent: it stays loaded, on its device.
+            Err(e) if was_too_long(&e) => {
+                tracing::warn!("recording too long for the speech engine");
+                return Ok(None);
+            }
             Err(e) => {
                 let on_gpu = self
                     .loaded

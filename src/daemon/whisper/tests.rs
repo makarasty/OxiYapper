@@ -77,6 +77,12 @@ struct Script {
     silent_cpu: bool,
     /// No GPU at all (CPU-only build): a GPU request runs on CPU with no warning.
     no_gpu: bool,
+    /// The worker process cannot be started: every load fails with `Error::Start`.
+    start_fails: bool,
+    /// Every run is refused as longer than the engine takes.
+    run_too_long: bool,
+    /// An engine that is cancelled does not answer in time: it is killed (`alive` false).
+    hang_on_cancel: bool,
     /// The samples every fake engine was handed, in order.
     heard: Rc<RefCell<Vec<Vec<f32>>>>,
     /// A dictation starts (this phase leaves Idle) in the middle of every run.
@@ -88,6 +94,10 @@ struct Script {
 type Loader = Box<dyn FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<Fake>>;
 type TestWorker = Worker<Fake, Loader>;
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent failure switches of a test fake"
+)]
 struct Fake {
     gpu: bool,
     info: LoadInfo,
@@ -97,11 +107,18 @@ struct Fake {
     times: bool,
     overtake: Rc<RefCell<Option<PhaseCell>>>,
     said: &'static str,
+    run_too_long: bool,
+    hang_on_cancel: bool,
+    /// Killed for not answering a cancel.
+    dead: bool,
 }
 
 impl Recognizer for Fake {
     fn info(&self) -> &LoadInfo {
         &self.info
+    }
+    fn alive(&self) -> bool {
+        !self.dead
     }
     fn set_token_times(&mut self, on: bool) {
         self.times = on;
@@ -119,7 +136,11 @@ impl Recognizer for Fake {
             phase.store(Phase::Recording);
         }
         if hooks.cancel.is_some_and(|cancel| cancel()) {
+            self.dead = self.hang_on_cancel;
             return Err(oxi_whisper::Error::Cancelled.into());
+        }
+        if self.run_too_long {
+            return Err(oxi_whisper::Error::TooLong.into());
         }
         if self.fail_run && self.gpu {
             anyhow::bail!("device lost");
@@ -154,6 +175,9 @@ impl Script {
             gpu_run_fails: false,
             silent_cpu: false,
             no_gpu: false,
+            start_fails: false,
+            run_too_long: false,
+            hang_on_cancel: false,
             heard: Rc::default(),
             overtake: Rc::default(),
             said: "hello",
@@ -164,6 +188,9 @@ impl Script {
         let s = self.clone();
         Box::new(move |path, choice, _| {
             s.calls.borrow_mut().push(choice.clone());
+            if s.start_fails {
+                return Err(oxi_whisper::Error::Start("access denied".into()).into());
+            }
             let asked_gpu = *choice != DeviceChoice::Cpu;
             let cpu = !asked_gpu || s.silent_cpu || s.no_gpu;
             if cpu && s.cpu_oom {
@@ -181,6 +208,9 @@ impl Script {
                 times: false,
                 overtake: s.overtake.clone(),
                 said: s.said,
+                run_too_long: s.run_too_long,
+                hang_on_cancel: s.hang_on_cancel,
+                dead: false,
                 info: LoadInfo {
                     device: (!cpu).then(|| "Vulkan0".into()),
                     warning: if asked_gpu && s.silent_cpu {
@@ -602,6 +632,9 @@ fn delete_model_unloads_what_is_loaded_and_removes_its_files() {
         times: false,
         overtake: Rc::default(),
         said: "hello",
+        run_too_long: false,
+        hang_on_cancel: false,
+        dead: false,
     });
     w.loaded_for = Some(w.identity());
     assert_eq!(w.delete_model("tiny"), DeleteResult::Done { freed: 6 });
@@ -1077,6 +1110,79 @@ fn gpu_failure_during_a_job_retries_that_job_on_cpu() {
         s.calls()[2..],
         [DeviceChoice::Cpu],
         "CPU until a config change"
+    );
+}
+
+#[test]
+fn load_failures_keep_memory_a_dead_engine_start_and_a_bad_model_apart() {
+    use oxi_whisper::Error;
+    let kind = |e: Error| load_failure(&e.into());
+    assert_eq!(kind(Error::OutOfMemory), ModelFailure::OutOfMemory);
+    assert_eq!(kind(Error::Start("x".into())), ModelFailure::EngineStart);
+    assert_eq!(kind(Error::Worker("x".into())), ModelFailure::Bad);
+    assert_eq!(kind(Error::Cancelled), ModelFailure::Bad);
+    assert_eq!(load_failure(&anyhow::anyhow!("other")), ModelFailure::Bad);
+    assert!(start_failed(&Error::Start("x".into()).into()));
+    assert!(!start_failed(&Error::Worker("x".into()).into()));
+}
+
+/// A worker process that cannot be started says nothing about the model or the GPU: no model is
+/// marked failed, no CPU retry runs, and no CPU pin is set.
+#[test]
+fn a_worker_that_cannot_start_is_neither_a_bad_model_nor_a_gpu_failure() {
+    let (r, mut s) = (rig("nostart"), Script::new());
+    s.start_fails = true;
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelFailed(ModelFailure::EngineStart));
+    assert_eq!(s.calls(), [DeviceChoice::Auto], "no CPU retry");
+    assert!(w.cpu_reason.is_none(), "no CPU pin");
+    assert!(w.failed.is_empty(), "no model remembered as failed");
+}
+
+/// A recording over the cap is refused before anything is sent: the engine stays loaded on its
+/// device, and the failure is not taken for a GPU failure.
+#[test]
+fn a_recording_too_long_for_the_engine_is_no_gpu_failure() {
+    let (r, mut s) = (rig("toolong"), Script::new());
+    s.run_too_long = true;
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    let _ = event(&rx);
+    job(&mut w);
+    assert_eq!(text(&rx), None);
+    assert_eq!(s.calls(), [DeviceChoice::Auto], "no CPU load");
+    assert!(w.loaded.is_some(), "the engine stays");
+    assert!(w.cpu_reason.is_none(), "no CPU pin");
+}
+
+/// An engine killed for ignoring a cancel is dropped, so the next job starts a fresh one.
+#[test]
+fn an_engine_killed_for_ignoring_a_cancel_is_not_kept() {
+    let (r, mut s) = (rig("hung"), Script::new());
+    s.hang_on_cancel = true;
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    let _ = event(&rx);
+    // Idle phase: every job was cancelled, so the run is stopped.
+    w.phase.store(Phase::Idle);
+    w.handle(WhisperCmd::Transcribe {
+        job: JobId(1),
+        samples: vec![0.0; 16],
+        profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
+    });
+    assert_eq!(text(&rx), None);
+    assert!(w.loaded.is_none(), "the hung engine is dropped");
+    assert!(w.cpu_reason.is_none(), "a cancel is no GPU failure");
+    job(&mut w);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(
+        s.calls(),
+        [DeviceChoice::Auto, DeviceChoice::Auto],
+        "a fresh engine"
     );
 }
 

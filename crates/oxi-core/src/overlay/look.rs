@@ -116,6 +116,7 @@ fn notice_look(notice: Notice) -> (Rgba, Icon) {
         Notice::NoModel
         | Notice::ModelBad
         | Notice::OutOfMemory
+        | Notice::EngineStart
         | Notice::DeviceLost
         | Notice::CaptureFailed
         | Notice::NoMicrophone

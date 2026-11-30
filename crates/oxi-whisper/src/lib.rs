@@ -48,6 +48,14 @@ pub enum Error {
     /// log and the tray reason, never dictated text.
     #[error("{0}")]
     Worker(String),
+    /// The worker process could not be started (blocked, no memory for it): says nothing about
+    /// the model file.
+    #[error("the speech engine process could not start: {0}")]
+    Start(String),
+    /// The recording is longer than the worker takes (more than the 120-minute cap); nothing
+    /// was sent and the worker is as it was.
+    #[error("the recording is too long for the speech engine")]
+    TooLong,
 }
 
 /// A cancel check for [`Engine::transcribe_with`].

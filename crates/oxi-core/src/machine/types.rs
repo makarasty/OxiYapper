@@ -127,6 +127,8 @@ pub enum ModelFailure {
     Bad,
     /// The load ran out of memory, also on the CPU.
     OutOfMemory,
+    /// The whisper worker process could not be started; says nothing about the model file.
+    EngineStart,
 }
 
 /// Why a stopped job has no audio for whisper (ARCHITECTURE 9 step 6, 11 item 17).
@@ -305,6 +307,8 @@ pub enum Notice {
     MicSilence,
     /// The model did not fit in memory, even on the CPU.
     OutOfMemory,
+    /// The process that runs the model could not start (blocked, or no memory for it).
+    EngineStart,
     /// The config migration turned history on; shown once, when the migrated file is written.
     HistoryOn,
     /// A mic or model failure ended a recording with speech: its audio is in the history.
