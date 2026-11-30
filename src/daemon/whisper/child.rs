@@ -4,7 +4,9 @@
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use oxi_core::device::Device;
@@ -37,20 +39,33 @@ pub(super) fn start_worker() -> io::Result<Child> {
     start(false)
 }
 
-/// The list a child answered, for the daemon's life; `None` until one did. An empty answer (no
-/// GPU at all) is an answer too.
+/// The last non-empty list a child answered; `None` until one did, and again after a scan that
+/// found no GPU. An empty list is never kept: a machine that got its GPU (an eGPU, a driver
+/// update) is offered it at the next call.
 static DEVICES: Mutex<Option<Vec<Device>>> = Mutex::new(None);
+/// A background refresh is under way.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+fn scan() -> Result<Vec<Device>, String> {
+    start(true)
+        .map_err(|e| e.to_string())
+        .and_then(|child| read_devices(child, LIST_WAIT).map_err(|e| e.to_string()))
+}
 
 /// The GPUs ggml sees, from a short-lived child: this process never starts the Vulkan loader. The
-/// first answer stands until [`forget_devices`] (every Model page open and Test page would start a
-/// child that loads Vulkan and every driver otherwise); a failed run is not kept, and the next
-/// call asks again.
+/// kept list stands, so opening the Model or Test page starts no child; with none kept a child
+/// runs now. A failed run is not kept either.
 pub fn list_devices() -> Vec<Device> {
-    cached(&DEVICES, || {
-        start(true)
-            .map_err(|e| e.to_string())
-            .and_then(|child| read_devices(child, LIST_WAIT).map_err(|e| e.to_string()))
-    })
+    cached(&DEVICES, scan)
+}
+
+/// A settings window connected: ask a child again in the background (the IPC thread never waits for
+/// it) and keep its list for the pages of this session; the list kept meanwhile is served as it
+/// is. One refresh at a time.
+pub fn refresh_devices() {
+    start_once(&REFRESHING, || {
+        refresh(&DEVICES, scan());
+    });
 }
 
 /// A load found the configured GPU gone (or one that was not listed): the list may be stale, so
@@ -59,8 +74,8 @@ pub(super) fn forget_devices() {
     *DEVICES.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// `cache`'s list, or what `scan` finds when there is none; a scan that fails leaves the cache
-/// empty and answers no GPUs.
+/// `cache`'s list, or what `scan` finds when there is none; only a non-empty find is kept, and a
+/// scan that fails answers no GPUs.
 fn cached(
     cache: &Mutex<Option<Vec<Device>>>,
     scan: impl FnOnce() -> Result<Vec<Device>, String>,
@@ -70,12 +85,46 @@ fn cached(
         return list.clone();
     }
     match scan() {
-        Ok(found) => held.insert(found).clone(),
+        Ok(found) => {
+            if !found.is_empty() {
+                *held = Some(found.clone());
+            }
+            found
+        }
         Err(e) => {
             tracing::warn!("cannot list the GPUs: {e}");
             Vec::new()
         }
     }
+}
+
+/// A scan's answer for `cache`: a list replaces what was kept, no GPU clears it, a failed run
+/// leaves it.
+fn refresh(cache: &Mutex<Option<Vec<Device>>>, found: Result<Vec<Device>, String>) {
+    match found {
+        Ok(list) => {
+            *cache.lock().unwrap_or_else(PoisonError::into_inner) =
+                (!list.is_empty()).then_some(list);
+        }
+        Err(e) => tracing::warn!("cannot list the GPUs: {e}"),
+    }
+}
+
+/// Runs `job` on a thread of its own unless `busy` says one is running; true when it started.
+fn start_once(busy: &'static AtomicBool, job: impl FnOnce() + Send + 'static) -> bool {
+    if busy.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let spawned = thread::Builder::new()
+        .name("gpu-list".into())
+        .spawn(move || {
+            job();
+            busy.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        busy.store(false, Ordering::Release);
+    }
+    spawned.is_ok()
 }
 
 #[cfg(test)]
@@ -112,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_scan_is_not_kept_and_an_empty_answer_is() {
+    fn a_failed_or_empty_scan_is_never_kept() {
         let cache = Mutex::new(None);
         let scans = std::cell::Cell::new(0);
         let ask = |found: Result<Vec<Device>, String>| {
@@ -122,14 +171,54 @@ mod tests {
             })
         };
         assert_eq!(ask(Err("child died".into())), Vec::<Device>::new());
-        assert_eq!(ask(Err("again".into())), Vec::<Device>::new());
-        assert_eq!(scans.get(), 2, "a failure asks again");
         assert_eq!(ask(Ok(Vec::new())), Vec::<Device>::new());
-        assert_eq!(ask(Ok(vec![gpu("late")])), Vec::<Device>::new());
+        assert_eq!(scans.get(), 2, "neither is kept: the next call asks again");
+        // A machine that gets a GPU later is offered it.
+        assert_eq!(ask(Ok(vec![gpu("late")])), [gpu("late")]);
+        assert_eq!(ask(Ok(Vec::new())), [gpu("late")]);
+        assert_eq!(scans.get(), 3);
+    }
+
+    #[test]
+    fn a_session_refresh_replaces_clears_or_keeps_the_list() {
+        let cache = Mutex::new(Some(vec![gpu("old")]));
+        let kept = || cache.lock().unwrap().clone();
+        refresh(&cache, Ok(vec![gpu("new"), gpu("igpu")]));
         assert_eq!(
-            scans.get(),
-            3,
-            "no GPU at all is an answer: no child per page open"
+            kept(),
+            Some(vec![gpu("new"), gpu("igpu")]),
+            "an eGPU appears"
         );
+        refresh(&cache, Err("timeout".into()));
+        assert_eq!(
+            kept().map(|l| l.len()),
+            Some(2),
+            "a failed run keeps the list"
+        );
+        refresh(&cache, Ok(Vec::new()));
+        assert_eq!(
+            kept(),
+            None,
+            "no GPU left: nothing kept, the next call scans"
+        );
+    }
+
+    #[test]
+    fn one_background_refresh_at_a_time() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = std::sync::mpsc::channel::<()>();
+        assert!(start_once(&BUSY, move || {
+            started.send(()).unwrap();
+            held.recv().unwrap();
+        }));
+        ready.recv().unwrap();
+        assert!(!start_once(&BUSY, || panic!("a second refresh ran")));
+        release.send(()).unwrap();
+        // Done: the flag clears and another can start.
+        while BUSY.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(start_once(&BUSY, || {}));
     }
 }

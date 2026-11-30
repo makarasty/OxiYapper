@@ -81,6 +81,8 @@ pub trait Host: Send + Sync + 'static {
     fn allow_foreground(&self, client: u32) -> io::Result<()>;
     /// The `Devices` push.
     fn devices(&self) -> Push;
+    /// A settings window connected: bring the GPU list up to date in the background (never wait).
+    fn settings_connected(&self) {}
     /// The `Stats` push.
     fn stats(&self) -> Push;
     /// Start a settings window.
@@ -612,6 +614,7 @@ impl Ctx {
                 session.client = conn.peer_pid().unwrap_or(0);
                 if session.settings.is_none() {
                     session.settings = Some(self.pushes.claim(session.client));
+                    self.host.settings_connected();
                     // A window that opens during a download shows it (no second DownloadModel).
                     let _ = self.io.send(IoCmd::Subscribed);
                 }
@@ -1536,6 +1539,10 @@ impl Host for SystemHost {
 
     fn allow_foreground(&self, client: u32) -> io::Result<()> {
         oxi_platform::os::pipe::allow_foreground(client)
+    }
+
+    fn settings_connected(&self) {
+        super::whisper::refresh_devices();
     }
 
     fn devices(&self) -> Push {
