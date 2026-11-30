@@ -19,6 +19,10 @@ whisper-rs = { workspace = true, features = ["raw-api"] } # raw-api re-exports w
 thiserror.workspace = true
 serde_json.workspace = true # Load and SetAdvanced of the worker child (src/worker.rs)
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+workspace = true
+features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] # EmptyWorkingSet of the worker child (src/worker.rs)
+
 [dev-dependencies]
 oxi-platform.workspace = true # WAV reader for the jfk.wav test
 

@@ -235,7 +235,7 @@ fn serve_frames(requests: &[Request<'_>]) -> Vec<Reply> {
         write_frame(&mut wire, &r.to_bytes()).unwrap();
     }
     let out = Arc::new(std::sync::Mutex::new(Vec::new()));
-    serve(Cursor::new(wire), Shared(Arc::clone(&out))).unwrap();
+    serve(Cursor::new(wire), Shared(Arc::clone(&out)), || {}).unwrap();
     let bytes = out.lock().unwrap().clone();
     let mut bytes = Cursor::new(bytes);
     let mut replies = Vec::new();
@@ -283,7 +283,7 @@ fn serve_ends_on_a_request_it_cannot_read() {
     )
     .unwrap();
     let mut out = Vec::new();
-    serve(Cursor::new(wire), &mut out).unwrap();
+    serve(Cursor::new(wire), &mut out, || {}).unwrap();
     assert!(out.is_empty(), "nothing after a wrong request");
 }
 
@@ -370,13 +370,18 @@ mod hung {
 
     /// A process that writes `bytes` to stdout and then does nothing for a minute.
     fn stand_in(bytes: &[u8]) -> Child {
+        stand_in_for(bytes, "Start-Sleep 60")
+    }
+
+    /// A process that writes `bytes` to stdout and then runs `after` (`""` ends it).
+    fn stand_in_for(bytes: &[u8], after: &str) -> Child {
         let list: Vec<String> = bytes.iter().map(u8::to_string).collect();
         let script = if bytes.is_empty() {
-            "Start-Sleep 60".to_owned()
+            after.to_owned()
         } else {
             format!(
                 "$o=[Console]::OpenStandardOutput(); $b=[byte[]]({}); $o.Write($b,0,$b.Length); \
-             $o.Flush(); Start-Sleep 60",
+             $o.Flush(); {after}",
                 list.join(",")
             )
         };
@@ -457,6 +462,55 @@ mod hung {
         );
     }
 
+    /// A child that answers the load and then exits.
+    fn loaded_frame() -> Vec<u8> {
+        frame(
+            &Reply::Loaded(LoadInfo {
+                device: None,
+                warning: None,
+            })
+            .to_bytes(),
+        )
+    }
+
+    fn load_stand_in(child: Child) -> Client {
+        Client::load_within(
+            child,
+            Path::new("m.bin"),
+            &DeviceChoice::Cpu,
+            &Advanced::default(),
+            Duration::from_secs(60),
+            Some(SECS),
+        )
+        .unwrap()
+    }
+
+    /// A child that died is a dead client (the daemon starts a fresh child on the same device); a
+    /// failure the child reports itself leaves it alive (that one is the engine's verdict).
+    #[test]
+    fn a_child_that_died_is_a_dead_client_and_one_that_reports_a_failure_is_not() {
+        let mut client = load_stand_in(stand_in_for(&loaded_frame(), ""));
+        let out = client.transcribe(&[0.0; 16], Language::EN, "", &mut |_| {}, None);
+        assert!(matches!(out, Err(Error::Worker(_))), "{out:?}");
+        assert!(!client.is_alive(), "the pipe broke: the child is gone");
+
+        let mut wire = loaded_frame();
+        wire.extend(frame(
+            &Reply::Failed {
+                kind: FailKind::Other,
+                message: "device lost".into(),
+            }
+            .to_bytes(),
+        ));
+        let mut client = load_stand_in(stand_in(&wire));
+        let out = client.transcribe(&[0.0; 16], Language::EN, "", &mut |_| {}, None);
+        assert!(
+            matches!(&out, Err(Error::Worker(m)) if m == "device lost"),
+            "{out:?}"
+        );
+        assert!(client.is_alive(), "its own failure is not a lost child");
+    }
+
     #[test]
     fn the_device_list_child_is_killed_after_its_frame_not_waited_for() {
         let child = stand_in(&frame(&Reply::Devices(Vec::new()).to_bytes()));
@@ -468,4 +522,29 @@ mod hung {
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!running(pid));
     }
+}
+
+/// The trim hook runs once per reply (a Load and each job answer), and not for a request that
+/// has no reply.
+#[test]
+fn the_after_reply_hook_runs_once_per_reply() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = |id| Request::Transcribe {
+        id,
+        language: Language::EN,
+        prompt: String::new(),
+        samples: Cow::Owned(vec![0.0; 16]),
+    };
+    let mut wire = Vec::new();
+    for r in [Request::SetTokenTimes(true), run(1), run(2)] {
+        write_frame(&mut wire, &r.to_bytes()).unwrap();
+    }
+    let mut out = Vec::new();
+    serve(Cursor::new(wire), &mut out, || {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    // The real hook is harmless on the test process too.
+    trim_memory();
 }

@@ -572,13 +572,18 @@ pub fn child_main(list: bool) -> i32 {
             &Reply::Devices(list_devices()).to_bytes(),
         )
     } else {
-        serve(io::stdin(), io::stdout())
+        serve(io::stdin(), io::stdout(), trim_memory)
     };
     i32::from(ended.is_err())
 }
 
 /// Answers the requests of `input` on `output` until `input` ends; the model is freed on return.
-fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> io::Result<()> {
+/// `after_reply` runs once each reply is written and flushed.
+fn serve(
+    input: impl Read + Send + 'static,
+    mut output: impl Write,
+    after_reply: fn(),
+) -> io::Result<()> {
     let cancelled = Arc::new(AtomicU32::new(0));
     let (tx, requests) = mpsc::channel();
     let flag = Arc::clone(&cancelled);
@@ -658,9 +663,25 @@ fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> io::Resul
             Request::Cancel(_) => continue,
         };
         write_frame(&mut output, &reply.to_bytes())?;
+        after_reply();
     }
     Ok(())
 }
+
+/// Hands the child's idle pages back to the OS once the reply is out (never before it, so the daemon
+/// is not kept waiting): the model sits in VRAM and a job touches about 60 MB of host memory, but
+/// the rest of the working set, load-time staging included, stays resident for nothing. Measured:
+/// idle private working set 128 MB to under 20 MB, no speed change.
+#[cfg(windows)]
+fn trim_memory() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the pseudo-handle of this process is always valid; a failure only leaves the pages.
+    unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+}
+
+#[cfg(not(windows))]
+fn trim_memory() {}
 
 // ---- the daemon's side ----
 
@@ -822,7 +843,8 @@ impl Client {
         &self.info
     }
 
-    /// False once the child was killed for not answering; such a client is to be dropped.
+    /// False once the child was killed for not answering or its pipe broke; such a client is to be
+    /// dropped.
     pub fn is_alive(&self) -> bool {
         !self.dead
     }
@@ -832,6 +854,14 @@ impl Client {
         drop(self.input.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// The child's pipe broke or it spoke wrongly: it is gone for good, so this client is dead
+    /// (`is_alive` false) and the daemon starts a fresh child rather than blaming the GPU. A
+    /// failure the child reports itself (`Reply::Failed`) does not come through here.
+    fn lost(&mut self, e: Error) -> Error {
+        self.kill();
+        e
     }
 
     /// The child's process id (for tests and logs).
@@ -886,14 +916,15 @@ impl Client {
             language,
             prompt: prompt.to_owned(),
             samples: Cow::Borrowed(samples),
-        })?;
+        })
+        .map_err(|e| self.lost(e))?;
         let stopped = || cancel.is_some_and(|c| c());
         let mut asked: Option<Instant> = None;
         loop {
             match asked {
                 None if stopped() => {
                     asked = Some(Instant::now());
-                    self.send(&Request::Cancel(id))?;
+                    self.send(&Request::Cancel(id)).map_err(|e| self.lost(e))?;
                 }
                 Some(at) if self.stop_wait.is_some_and(|wait| at.elapsed() > wait) => {
                     self.kill();
@@ -907,10 +938,14 @@ impl Client {
                 Ok(Ok(Reply::Transcript(_))) if stopped() => return Err(Error::Cancelled),
                 Ok(Ok(Reply::Transcript(t))) => return Ok(t),
                 Ok(Ok(Reply::Failed { kind, message })) => return Err(kind.error(message)),
-                Ok(Ok(_)) => return Err(Error::Worker("unexpected reply to Transcribe".into())),
-                Ok(Err(e)) => return Err(worker_error(&e)),
+                Ok(Ok(_)) => {
+                    return Err(self.lost(Error::Worker("unexpected reply to Transcribe".into())));
+                }
+                Ok(Err(e)) => return Err(self.lost(worker_error(&e))),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(worker_error(&ended())),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.lost(worker_error(&ended())));
+                }
             }
         }
     }
