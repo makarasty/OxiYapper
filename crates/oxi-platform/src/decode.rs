@@ -19,13 +19,14 @@ use std::time::Duration;
 use hound::{SampleFormat, WavReader};
 use lewton::inside_ogg::OggStreamReader;
 use oxi_core::audio::resample;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_ALAC, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions};
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_ALAC, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use thiserror::Error;
 
 /// The longest audio taken, in minutes (the cap `audio.max_seconds` allows).
@@ -359,64 +360,64 @@ fn decode_stream(file: File, ext: &str, rate: u32) -> Result<Vec<f32>, DecodeErr
     let mut hint = Hint::new();
     hint.with_extension(ext);
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| match e {
             SymError::Unsupported(_) => unsupported(if ext.is_empty() { "this file" } else { ext }),
             _ => DecodeError::Corrupt,
         })?;
-    let mut format = probed.format;
-    let (id, params) = format
+    let (id, frames, params) = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .map(|t| (t.id, t.codec_params.clone()))
+        .find_map(|t| match &t.codec_params {
+            Some(CodecParameters::Audio(p)) if p.codec != CODEC_ID_NULL_AUDIO => {
+                Some((t.id, t.num_frames, p.clone()))
+            }
+            _ => None,
+        })
         .ok_or_else(|| unsupported("this audio"))?;
     let mut decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|_| {
             unsupported(match params.codec {
-                CODEC_TYPE_OPUS => "Opus",
-                CODEC_TYPE_ALAC => "ALAC",
+                CODEC_ID_OPUS => "Opus",
+                CODEC_ID_ALAC => "ALAC",
                 _ => "this audio codec",
             })
         })?;
     // The container's length, when it tells one, refuses a long file before decoding it.
-    if let (Some(from), Some(frames)) = (params.sample_rate, params.n_frames) {
+    if let (Some(from), Some(frames)) = (params.sample_rate, frames) {
         check_length(frames, from)?;
     }
     let mut sink: Option<Sink> = None;
-    let mut buffer: Option<SampleBuffer<f32>> = None;
+    let mut samples: Vec<f32> = Vec::new();
     loop {
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
             // The end of the stream, and a file cut short: what was read stays.
-            Err(SymError::IoError(_) | SymError::ResetRequired) => break,
+            Ok(None) | Err(SymError::IoError(_) | SymError::ResetRequired) => break,
             Err(_) => return Err(DecodeError::Corrupt),
         };
-        if packet.track_id() != id {
+        if packet.track_id != id {
             continue;
         }
         match decoder.decode(&packet) {
             Ok(block) => {
-                let spec = *block.spec();
+                let from = block.spec().rate();
                 if sink.is_none() {
                     // The told length is in the decoder's frames only when the rates agree.
-                    let told = params
-                        .n_frames
-                        .filter(|_| params.sample_rate == Some(spec.rate));
-                    sink = Some(Sink::new(spec.rate, rate, told)?);
+                    let told = frames.filter(|_| params.sample_rate == Some(from));
+                    sink = Some(Sink::new(from, rate, told)?);
                 }
-                let buf =
-                    buffer.get_or_insert_with(|| SampleBuffer::new(block.capacity() as u64, spec));
-                buf.copy_interleaved_ref(block);
+                block.copy_to_vec_interleaved(&mut samples);
+                let channels = block.spec().channels().count();
                 if let Some(sink) = &mut sink {
-                    sink.push(buf.samples(), spec.channels.count())?;
+                    sink.push(&samples, channels)?;
                 }
             }
             // One bad frame is skipped, as players do.

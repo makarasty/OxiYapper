@@ -1733,6 +1733,7 @@ fn settings_rows_lead_with_distinct_glyphs() {
 #[allow(unused_qualifications)]
 mod browse_probe {
     slint::slint! {
+        #[edition = "1.19"]
         import { Icons, PathField } from "../ui/theme/index.slint";
         export component BrowseProbe inherits Window {
             in property <bool> file;

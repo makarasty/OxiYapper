@@ -16,6 +16,7 @@ mod common;
 #[allow(unused_qualifications)]
 mod controls {
     slint::slint! {
+        #[edition = "1.19"]
         import { Palette } from "std-widgets.slint";
         import { Theme, Icons, Button, Group, ActivityHeatmap, PathField, PositionTiles, TilePicker, Tip, InfoTip, IconButton, TextField } from "../ui/theme/index.slint";
         import { HoverTip } from "../ui/theme/components/base.slint";

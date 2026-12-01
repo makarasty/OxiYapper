@@ -5,7 +5,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92" # slint 1.18 needs it
+rust-version = "1.95" # slint 1.19 needs it
 license = "MIT OR Apache-2.0"
 publish = false
 repository = "https://github.com/makarasty/OxiYapper"
@@ -37,25 +37,27 @@ hound = "3.5"
 lewton = "0.10.2"
 # File transcription decoders (MPL-2.0, per-crate exception in deny.toml): mp3, aac, mp4, flac only;
 # wav and ogg stay on hound and lewton.
-# Held at 0.5: 0.6 rewrote the probe/codec API that oxi-platform decode.rs uses; port before bumping.
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac"] }
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac"] }
 # lewton's own Ogg reader, used to check the Vorbis headers before lewton reads them.
 ogg = "0.9"
+# Held at 1.2 (2026-12-01): 2.0 ships a new model that scores the 300 Hz tones of the oxi-core
+# signal tests as silence (6 fail); HOLD_FRAMES and the thresholds in audio/trim.rs were measured
+# on 1.x and need re-measuring on real speech before the bump.
 earshot = "1.2"
 nnnoiseless = "0.5"
 unicode-normalization = "0.1.26"
-windows-sys = "0.61"
+windows-sys = "0.101"
 # WinRT clipboard history (Win+V) beside windows-sys; features are set where it is used.
-windows = { version = "0.62", default-features = false }
+windows = { version = "0.101", default-features = false }
 # `#[implement]` of `windows` expands to `::windows_core` paths (oxi-platform capture/watch.rs).
-windows-core = { version = "0.62", default-features = false }
+windows-core = { version = "0.101", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 ab_glyph = "0.2"
 rfd = { version = "0.18", default-features = false }
 # One exact Slint release for all three; bump them together.
-slint = { version = "=1.18.1", default-features = false }
-slint-build = "=1.18.1"
-i-slint-backend-testing = "=1.18.1"
+slint = { version = "=1.19.1", default-features = false }
+slint-build = "=1.19.1"
+i-slint-backend-testing = "=1.19.1"
 sha2 = "0.11"
 ureq = { version = "3.5", default-features = false }
 proptest = "1.12"
