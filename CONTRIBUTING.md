@@ -16,7 +16,7 @@ One executable, `OxiYapper`. Without arguments it runs the resident daemon (tray
 
 ## Build
 
-Rust 1.92+ (Slint 1.18 needs it), CMake, LLVM/clang (for bindgen). Pick the GPU backend with a feature:
+Rust 1.95+ (Slint 1.19 needs it), CMake, LLVM/clang (for bindgen). Pick the GPU backend with a feature:
 
 | Feature | Backend | Extra requirements |
 |---|---|---|

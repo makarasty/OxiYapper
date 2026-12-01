@@ -15,6 +15,7 @@ use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, PlatformError};
 
 slint::slint! {
+    #[edition = "1.19"]
     import { Theme, Shell, Icons, Card, Group, Row, SliderRow, ToggleRow, Divider, Combo, Switch, Button, StatusChip, IconLabel } from "../ui/theme/index.slint";
     import { HoverTip } from "../ui/theme/components/base.slint";
 

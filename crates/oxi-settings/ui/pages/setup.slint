@@ -80,6 +80,9 @@ export component SetupPage inherits Rectangle {
     in property <length> pad;
     in property <length> top;
     property <int> last: 4;
+    // The step's height: body's, worked out from the window, because a step sized from
+    // body.height itself is a binding loop under Slint edition 1.19 (the gallery, the keyboard).
+    property <length> room: root.height - root.top - root.pad - tabs.preferred-height - footer.preferred-height - 2 * Theme.header-bottom;
     background: Theme.bg-page;
     // Nothing under the wizard takes a click.
     TouchArea { }
@@ -89,7 +92,7 @@ export component SetupPage inherits Rectangle {
         padding-top: root.top;
         padding-bottom: root.pad;
         spacing: Theme.header-bottom;
-        SubTabs {
+        tabs := SubTabs {
             items: [@tr("Welcome"), @tr("Model"), @tr("Hotkey"), @tr("Microphone"), @tr("Try it")];
             selected: SetupState.step;
             picked(i) => {
@@ -124,7 +127,7 @@ export component SetupPage inherits Rectangle {
                 }
             }
             if SetupState.step == 1: ModelStep {
-                room: body.height;
+                room: root.room;
             }
             if SetupState.step == 2: VerticalLayout {
                 alignment: start;
@@ -132,7 +135,7 @@ export component SetupPage inherits Rectangle {
                     HotkeyState.shown();
                 }
                 HotkeyKeys {
-                    free-height: body.height;
+                    free-height: root.room;
                 }
             }
             if SetupState.step == 3: VerticalLayout {
@@ -179,7 +182,7 @@ export component SetupPage inherits Rectangle {
                 }
             }
         }
-        HorizontalLayout {
+        footer := HorizontalLayout {
             spacing: Theme.control-gap;
             Button {
                 text: @tr("Skip setup");

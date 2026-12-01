@@ -686,6 +686,7 @@ mod tests {
         use std::rc::Rc;
 
         slint::slint! {
+            #[edition = "1.19"]
             export component Measure inherits Window {
                 in property <string> family;
                 in property <string> label;

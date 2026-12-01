@@ -20,6 +20,7 @@ use windows::ApplicationModel::DataTransfer::{
     Clipboard as Winrt, ClipboardHistoryItem, ClipboardHistoryItemsResultStatus,
     StandardDataFormats,
 };
+use windows::Foundation::DateTime;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT,
@@ -442,7 +443,7 @@ impl Clipboard for WinClipboard {
                     .iter()
                     .map(|item| {
                         Ok(HistoryItem {
-                            id: item.Id().map_err(winrt("Id"))?.to_string(),
+                            id: item.Id().map_err(winrt("Id"))?.to_string_lossy(),
                             text: item_text(item),
                         })
                     })
@@ -458,7 +459,7 @@ impl Clipboard for WinClipboard {
             with_items(|items| {
                 items
                     .iter()
-                    .map(|item| item.Id().map(|id| id.to_string()))
+                    .map(|item| item.Id().map(|id| id.to_string_lossy()))
                     .collect::<Result<_, _>>()
                     .map_err(winrt("Id"))
             })
@@ -591,7 +592,7 @@ fn with_items<R>(
         return Ok(None);
     }
     let mut items: Vec<ClipboardHistoryItem> = result.Items().map_err(&call)?.into_iter().collect();
-    items.sort_by_key(|i| std::cmp::Reverse(i.Timestamp().map_or(0, |t| t.UniversalTime)));
+    items.sort_by_key(|i| std::cmp::Reverse(i.Timestamp().map_or(0, DateTime::ticks)));
     f(&items).map(Some)
 }
 
@@ -607,7 +608,7 @@ fn item_text(item: &ClipboardHistoryItem) -> Option<String> {
         .ok()?
         .join()
         .ok()
-        .map(|h| h.to_string())
+        .map(|h| h.to_string_lossy())
 }
 
 /// A `WinRT` error as the failed call and its HRESULT.

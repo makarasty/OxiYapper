@@ -40,8 +40,9 @@ features = [
 # The crate `#[windows::core::implement]` expands to; same version as `windows`, already in the tree via cpal.
 [target.'cfg(windows)'.dependencies.windows-core]
 workspace = true
+features = ["proc-macros"] # `#[implement]`; a feature of its own since 0.101
 
-# Each feature is the module of the listed API in windows-sys 0.61.2 (src/Windows/Win32/...).
+# Each feature is the module of the listed API in windows-sys 0.101 (src/Windows/Win32/...).
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
 features = [

@@ -50,10 +50,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "symphonia-bundle-flac" }, # file-level copyleft, unmodified
     { allow = ["MPL-2.0"], crate = "symphonia-bundle-mp3" }, # file-level copyleft, unmodified
     { allow = ["MPL-2.0"], crate = "symphonia-codec-aac" }, # file-level copyleft, unmodified
+    { allow = ["MPL-2.0"], crate = "symphonia-common" }, # file-level copyleft, unmodified; replaced utils-xiph in 0.6
     { allow = ["MPL-2.0"], crate = "symphonia-core" }, # file-level copyleft, unmodified
     { allow = ["MPL-2.0"], crate = "symphonia-format-isomp4" }, # file-level copyleft, unmodified
     { allow = ["MPL-2.0"], crate = "symphonia-metadata" }, # file-level copyleft, unmodified
-    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" }, # file-level copyleft, unmodified
 ]
 
 [bans]
