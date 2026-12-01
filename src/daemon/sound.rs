@@ -1,5 +1,5 @@
 //! Sound worker: plays the start, stop, done, cancel and error sounds (`oxi_core::sounds`) on the
-//! default output. The clips are loaded when the config arrives, so a custom `.wav` or `.ogg` is
+//! default output. A custom `.wav` or `.ogg` is loaded when the config arrives, so it is
 //! read once, and a file that cannot be used falls back to the default sound and comes back as a
 //! warning: it never stops a dictation. A sound that cannot be played (no output device, a
 //! stream error, an output slow to open) comes back as a warning too, not only in the log.
@@ -8,6 +8,7 @@
 //! overlap, and closes [`KEEP`] after the last one ends, so an idle daemon holds no device (a
 //! Bluetooth headset can sleep) and a dictation pays the open once, not for each of its sounds.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -157,6 +158,23 @@ pub fn spawn(rx: Receiver<SoundCmd>, inbox: Sender<Inbox>) -> io::Result<JoinHan
     })
 }
 
+/// What a role plays. A built-in is kept as its id and made at its first play (under 0.2 ms), so
+/// a daemon that never plays it holds no samples of it.
+#[derive(Debug, Clone, PartialEq)]
+enum Source {
+    Builtin(Builtin),
+    Custom(Clip),
+}
+
+impl Source {
+    fn clip(&self) -> Cow<'_, Clip> {
+        match self {
+            Self::Builtin(b) => Cow::Owned(Clip::builtin(*b)),
+            Self::Custom(clip) => Cow::Borrowed(clip),
+        }
+    }
+}
+
 /// A role's clip as the output wants it: at its rate, scaled by the volume.
 type Cached = Option<(u32, Arc<[f32]>)>;
 
@@ -165,13 +183,13 @@ struct Player {
     enabled: bool,
     volume: f64,
     /// `None`: the sound is Off and plays nothing.
-    start: Option<Clip>,
-    stop: Option<Clip>,
-    done: Option<Clip>,
+    start: Option<Source>,
+    stop: Option<Source>,
+    done: Option<Source>,
     /// `sounds.done_enabled`: the done sound has its own switch.
     done_enabled: bool,
-    cancel: Option<Clip>,
-    error: Option<Clip>,
+    cancel: Option<Source>,
+    error: Option<Source>,
     /// The roles' clips ready for the output (start, stop, done, cancel, error): resampled and
     /// scaled once, until the next config or a different output rate.
     ready: [Cached; 5],
@@ -197,12 +215,12 @@ impl Player {
         Self {
             enabled: false,
             volume: 0.0,
-            start: Some(Clip::builtin(Builtin::default_for(Sound::Start))),
-            stop: Some(Clip::builtin(Builtin::default_for(Sound::Stop))),
-            done: Some(Clip::builtin(Builtin::default_for(Sound::Done))),
+            start: Some(Source::Builtin(Builtin::default_for(Sound::Start))),
+            stop: Some(Source::Builtin(Builtin::default_for(Sound::Stop))),
+            done: Some(Source::Builtin(Builtin::default_for(Sound::Done))),
             done_enabled: true,
-            cancel: Some(Clip::builtin(Builtin::default_for(Sound::Cancel))),
-            error: Some(Clip::builtin(Builtin::default_for(Sound::Error))),
+            cancel: Some(Source::Builtin(Builtin::default_for(Sound::Cancel))),
+            error: Some(Source::Builtin(Builtin::default_for(Sound::Error))),
             ready: Default::default(),
             config_warnings: Vec::new(),
             preview_warning: None,
@@ -379,7 +397,7 @@ impl Player {
 
     /// Plays `clip` at `volume`. A role's clip (`slot`) is resampled and scaled once; a preview
     /// is not kept.
-    fn play_clip(&mut self, clip: &Clip, volume: f64, slot: Option<usize>, now: Instant) {
+    fn play_clip(&mut self, source: &Source, volume: f64, slot: Option<usize>, now: Instant) {
         let Some((rate, now)) = self.output(now) else {
             return;
         };
@@ -389,7 +407,7 @@ impl Player {
             .map(|(_, samples)| Arc::clone(samples));
         let samples = match cached {
             Some(samples) => samples,
-            None => match ready(clip, volume, rate) {
+            None => match ready(&source.clip(), volume, rate) {
                 Ok(samples) => {
                     if let Some(i) = slot {
                         self.ready[i] = Some((rate, Arc::clone(&samples)));
@@ -432,21 +450,21 @@ fn warning(kind: Kind, line: String) -> SoundWarning {
 
 /// The clip for the setting `text` of `key`, `None` for Off. A custom file that cannot be used,
 /// or an id that is not known, gives the `default` built-in and a warning line.
-fn load(key: &str, text: &str, role: Sound, default: Builtin) -> (Option<Clip>, Option<String>) {
+fn load(key: &str, text: &str, role: Sound, default: Builtin) -> (Option<Source>, Option<String>) {
     match try_load(text, role) {
         Ok(clip) => (clip, None),
         Err(why) => {
             let line = format!("sounds.{key}: {why}, using {}", default.id());
-            (Some(Clip::builtin(default)), Some(line))
+            (Some(Source::Builtin(default)), Some(line))
         }
     }
 }
 
 /// The clip for the setting `text` of `role` (`None`: Off), or why it cannot be used.
-fn try_load(text: &str, role: Sound) -> Result<Option<Clip>, String> {
+fn try_load(text: &str, role: Sound) -> Result<Option<Source>, String> {
     match Choice::parse_for(role, text) {
-        Ok(Choice::Builtin(b)) => Ok(Some(Clip::builtin(b))),
-        Ok(Choice::Custom(path)) => load_custom(&path).map(Some),
+        Ok(Choice::Builtin(b)) => Ok(Some(Source::Builtin(b))),
+        Ok(Choice::Custom(path)) => load_custom(&path).map(|c| Some(Source::Custom(c))),
         Ok(Choice::Off) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -484,7 +502,7 @@ mod tests {
         let (clip, warning) = load("start", "pop", Sound::Start, Builtin::Rise);
         assert_eq!(
             clip,
-            Some(Clip::builtin(Builtin::Rise)),
+            Some(Source::Builtin(Builtin::Rise)),
             "legacy pop is the start default"
         );
         assert_eq!(warning, None);
@@ -499,7 +517,10 @@ mod tests {
         let (_, warning) = load("done", path.to_str().unwrap(), Sound::Done, Builtin::Pop);
         assert!(warning.unwrap().contains("Ogg Vorbis"), "judged by content");
         let (clip, warning) = load("error", "fault", Sound::Error, Builtin::Fault);
-        assert_eq!((clip, warning), (Some(Clip::builtin(Builtin::Fault)), None));
+        assert_eq!(
+            (clip, warning),
+            (Some(Source::Builtin(Builtin::Fault)), None)
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -666,9 +687,9 @@ mod tests {
         };
         assert_eq!(player.configure(&sounds), [] as [SoundWarning; 0]);
         // The old ids are the default of the role they stand in.
-        assert_eq!(player.done, Some(Clip::builtin(Builtin::Pop)));
-        assert_eq!(player.cancel, Some(Clip::builtin(Builtin::Tick)));
-        assert_eq!(player.error, Some(Clip::builtin(Builtin::Fault)));
+        assert_eq!(player.done, Some(Source::Builtin(Builtin::Pop)));
+        assert_eq!(player.cancel, Some(Source::Builtin(Builtin::Tick)));
+        assert_eq!(player.error, Some(Source::Builtin(Builtin::Fault)));
     }
 
     #[test]
@@ -677,6 +698,7 @@ mod tests {
         std::fs::write(&path, tiny_wav()).unwrap();
         let (clip, warning) = load("stop", path.to_str().unwrap(), Sound::Stop, Builtin::Fall);
         let clip = clip.unwrap();
+        let clip = clip.clip();
         assert_eq!((clip.rate, clip.samples.len()), (8_000, 80));
         assert_eq!(warning, None);
         let _ = std::fs::remove_file(path);
@@ -695,7 +717,7 @@ mod tests {
             "no-such-id",
         ] {
             let (clip, warning) = load("start", setting, Sound::Start, Builtin::Rise);
-            assert_eq!(clip, Some(Clip::builtin(Builtin::Rise)), "{setting}");
+            assert_eq!(clip, Some(Source::Builtin(Builtin::Rise)), "{setting}");
             let warning = warning.unwrap_or_else(|| panic!("no warning for {setting}"));
             assert!(warning.starts_with("sounds.start: "), "{warning}");
             let using = format!(", using {}", Builtin::Rise.id());
@@ -744,8 +766,8 @@ mod tests {
         let warnings = player.configure(&sounds);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].kind, Kind::Unused(Sound::Start));
-        assert_eq!(player.stop, Some(Clip::builtin(Builtin::Fall)));
-        assert_eq!(player.start, Some(Clip::builtin(Builtin::Rise)));
+        assert_eq!(player.stop, Some(Source::Builtin(Builtin::Fall)));
+        assert_eq!(player.start, Some(Source::Builtin(Builtin::Rise)));
         assert_eq!(
             player.configure(&Sounds::default()),
             [] as [SoundWarning; 0]

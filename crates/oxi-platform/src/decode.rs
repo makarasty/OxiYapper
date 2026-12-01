@@ -469,8 +469,7 @@ pub fn decode_in_child(path: &Path, rate: u32, stop: &AtomicBool) -> Result<Vec<
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
-    #[cfg(windows)]
-    job::guard(&child);
+    guard_child(&child);
     let Some(out) = child.stdout.take() else {
         end(&mut child);
         return Err(DecodeError::Corrupt);
@@ -516,6 +515,15 @@ fn wait(
             }
         }
     }
+}
+
+/// Puts a child of this process (the decoder above, the whisper worker) in the kill-on-close job,
+/// so it never outlives the daemon. Off Windows there is no job: the caller's own end kills it.
+pub fn guard_child(child: &Child) {
+    #[cfg(windows)]
+    job::guard(child);
+    #[cfg(not(windows))]
+    let _ = child;
 }
 
 /// Set by the daemon's orderly quit: every decode in hand kills its child and ends as `Stopped`.

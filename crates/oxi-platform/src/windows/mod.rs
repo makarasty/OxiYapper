@@ -1,12 +1,14 @@
 //! Windows implementations of the platform traits (ARCHITECTURE section 4).
 
 pub mod clipboard;
+pub mod dirwatch;
 pub mod display;
 pub mod foreground;
 pub mod hook;
 pub mod input;
 pub mod keys;
 pub mod launchers;
+pub mod mapped;
 pub mod overlay;
 pub mod pipe;
 pub mod shortcuts;

@@ -372,7 +372,7 @@ fn is_punctuation(c: char) -> bool {
 ///
 /// shortcut: words are split on spaces, so unspaced CJK text is one word per line; split by
 /// character when a CJK phrase set is added.
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     let fold = |c| if c == 'ё' { 'е' } else { c };
     let mut clean = String::with_capacity(text.len());
     for c in text.to_lowercase().nfc() {

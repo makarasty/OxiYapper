@@ -1734,3 +1734,29 @@ fn a_bounce_after_a_release_without_tail_or_gap_is_one_job() {
     assert_eq!(s.core(3000 + BOUNCE.0, Event::Tick), stop(J0));
     assert_eq!(s.core(3200, Event::Tick), [], "one job");
 }
+
+/// A recognition test of another model (or a dead worker process) empties the worker while the
+/// machine still counts the model loaded: without `ModelDropped` the next key-down skips the
+/// preload and the load happens after the key-up.
+#[test]
+fn a_model_dropped_behind_the_machines_back_is_preloaded_at_the_next_key_down() {
+    let mut s = Sim(State::new(untailed()));
+    assert!(s.core(0, Event::ChordDown).contains(&Effect::Preload));
+    s.at(100, Event::Esc);
+    s.at(200, Event::ModelLoaded);
+    assert!(
+        !s.core(2000, Event::ChordDown).contains(&Effect::Preload),
+        "loaded: nothing to preload"
+    );
+    s.at(2100, Event::Esc);
+    assert_eq!(s.core(3000, Event::ModelDropped), []);
+    assert!(s.core(4000, Event::ChordDown).contains(&Effect::Preload));
+    // Told while recording, the load starts at once.
+    s.at(4100, Event::Esc);
+    s.at(5000, Event::ModelLoaded);
+    s.at(6000, Event::ChordDown);
+    assert!(s.core(6100, Event::ModelDropped).contains(&Effect::Preload));
+    // Not loaded: nothing to tell.
+    let mut idle = Sim(State::new(untailed()));
+    assert_eq!(idle.core(0, Event::ModelDropped), []);
+}

@@ -378,13 +378,16 @@ fn label_font() -> Option<FontRef<'static>> {
 }
 
 fn font_from(path: &Path) -> Option<FontRef<'static>> {
-    let bytes = std::fs::read(path)
+    let mapped = oxi_platform::os::mapped::Mapped::open(path)
         .map_err(|e| tracing::warn!(kind = ?e.kind(), "overlay font not read, labels off"))
         .ok()?;
-    // Leaked once: the overlay that borrows it lives until the process ends.
-    FontRef::try_from_slice(Box::leak(bytes.into_boxed_slice()))
+    // Checked on the borrowed view first: a file that is no font is unmapped again, not kept.
+    FontRef::try_from_slice(&mapped)
         .map_err(|e| tracing::warn!("overlay font not usable, labels off: {e}"))
-        .ok()
+        .ok()?;
+    // Mapped for good: the overlay that borrows it lives until the process ends, and the pages
+    // are the file's own, so only the ones a label draws from are ever loaded.
+    FontRef::try_from_slice(mapped.leak()).ok()
 }
 
 /// The hook's first chord; a chord that does not parse falls back to the default one, as a

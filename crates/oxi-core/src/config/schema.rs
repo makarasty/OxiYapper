@@ -122,6 +122,22 @@ pub struct Audio {
 
 impl Audio {
     pub const METER_SENSITIVITY_DB: RangeInclusive<f32> = -20.0..=20.0;
+    /// The longest recording the app takes, in seconds: 120 minutes (SPEC), the top of the
+    /// settings slider. The frame limit of the whisper worker is derived from it.
+    pub const MAX_SECONDS_CAP: u32 = 7200;
+
+    /// Puts `max_seconds` down to [`Self::MAX_SECONDS_CAP`] and says so.
+    pub(crate) fn clamp_max_seconds(&mut self) -> Option<String> {
+        let v = self.max_seconds;
+        if v <= Self::MAX_SECONDS_CAP {
+            return None;
+        }
+        self.max_seconds = Self::MAX_SECONDS_CAP;
+        Some(format!(
+            "audio.max_seconds = {v} is above {cap}, using {cap}",
+            cap = Self::MAX_SECONDS_CAP
+        ))
+    }
 
     /// Puts `meter_sensitivity_db` back in range (NaN becomes the default) and says so.
     pub(crate) fn clamp_meter_sensitivity(&mut self) -> Option<String> {

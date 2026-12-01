@@ -203,6 +203,7 @@ impl ConfigFile {
             .audio
             .clamp_meter_sensitivity()
             .into_iter()
+            .chain(config.audio.clamp_max_seconds())
             .chain(config.model.normalise_recent_languages())
             .chain(config.sounds.normalise())
             .chain(config.hotkey.clamp_hold_gap())

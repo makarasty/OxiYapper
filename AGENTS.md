@@ -13,9 +13,10 @@
    - local test gate is `cargo test` (`cargo-nextest` is not installed here); nextest is CI only.
    - GPU build: `cargo build --release --features vulkan`
 4. Never commit owner data or models: no `.wav`, `.bin`, `.gguf`, dictation history, dictionary or replacement files from a real person, no reference phrase text. Bench data stays in the private folder passed as `OXI_BENCH_DIR`. Fixtures are synthetic.
-5. No network calls outside the model download and update check modules. No telemetry. Dictated text never goes into logs.
+5. No network calls outside the model download, update check and cloud engine modules; a cloud engine calls out only after the person turned it on (SPEC round 6). No telemetry. Dictated text and API keys never go into logs.
 6. Every GitHub Action is pinned to a full commit SHA with a version comment; no `pull_request_target`; `permissions: contents: read` unless a job needs more.
 7. New dependencies: add the version to `[workspace.dependencies]` in the root `Cargo.toml`; licence must pass `deny.toml`.
 8. Pedantic clippy is on. Fix the lint; an `#[allow]` needs a one-line reason.
 9. UI work obeys `docs/UI-RULES.md`.
 10. Tests leave no trace on disk. Every temp folder a test makes is removed when it ends (a guard whose `Drop` deletes it, not a cleanup at the next start). Never create a file at a real model or recording size (`set_len` allocates real disk on NTFS): inject the size, or keep fakes to a few KB. In November 2026 leaked test folders with 2.9 GB fake models filled drive C with 357 GB.
+11. Clean up after the task, not later. One build cache only: `C:\t\oxi` (no second target dir, no target dir in a worktree; a worktree build sets the same `CARGO_TARGET_DIR`). Scratch copies of the exe, portable data folders, bench outputs, decoded or converted audio and downloaded test models go in one scratch folder you delete before you report. The report names every path you created outside the repo and says it is gone, plus the current size of `C:\t\oxi`.

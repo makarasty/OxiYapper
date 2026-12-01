@@ -127,6 +127,8 @@ pub enum ModelFailure {
     Bad,
     /// The load ran out of memory, also on the CPU.
     OutOfMemory,
+    /// The whisper worker process could not be started; says nothing about the model file.
+    EngineStart,
 }
 
 /// Why a stopped job has no audio for whisper (ARCHITECTURE 9 step 6, 11 item 17).
@@ -200,6 +202,10 @@ pub enum Event {
     /// model transcribed the job instead.
     ModelFellBack(String),
     ModelLoaded,
+    /// The worker dropped the model it held (a test or word-times run for another model took its
+    /// place, or its process died) while the machine counts it loaded: the next key-down loads
+    /// it while the user speaks, not after the key-up.
+    ModelDropped,
     ModelFailed(ModelFailure),
     /// New settings; applied when the machine is Idle (item 11).
     ConfigChanged(MachineConfig),
@@ -305,6 +311,8 @@ pub enum Notice {
     MicSilence,
     /// The model did not fit in memory, even on the CPU.
     OutOfMemory,
+    /// The process that runs the model could not start (blocked, or no memory for it).
+    EngineStart,
     /// The config migration turned history on; shown once, when the migrated file is written.
     HistoryOn,
     /// A mic or model failure ended a recording with speech: its audio is in the history.

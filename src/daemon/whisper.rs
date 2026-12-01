@@ -28,12 +28,15 @@ use oxi_core::strings;
 use oxi_core::text::{Outcome, TextOptions};
 use oxi_core::tuning::{self, SettingsSet};
 use oxi_core::types::Language;
-use oxi_whisper::{Cancel, Engine, LoadInfo, Transcript};
+use oxi_whisper::worker::Client;
+use oxi_whisper::{Cancel, LoadInfo, Transcript};
 
 use super::cmd::{Inbox, TestJob, WhisperCmd};
 use super::io;
 use super::ipc::{Origin, Pushes};
 use crate::pipeline::{self, TextAssets};
+
+mod child;
 
 /// A dictation of at least this long (ms) with fewer characters per second than [`SPARSE_CPS`]
 /// logs a warning: whisper may have dropped most of it (counts only).
@@ -56,9 +59,13 @@ struct Hooks<'a> {
     cancel: Option<&'a Cancel>,
 }
 
-/// One loaded model; [`Engine`] in the daemon, a fake in the tests.
+/// One loaded model; a [`Client`] of the whisper child process in the daemon, a fake in the tests.
 trait Recognizer {
     fn info(&self) -> &LoadInfo;
+    /// False once the engine was killed for not answering (a hung worker): it is to be dropped.
+    fn alive(&self) -> bool {
+        true
+    }
     /// Takes the per-run engine parameters for the next run.
     fn set_advanced(&mut self, _: &Advanced) {}
     /// Makes the next runs give word times (whisper's token timestamps), or stops that.
@@ -86,12 +93,30 @@ enum Tap {
     },
 }
 
-/// The failure a failed model load is: memory, or a model that cannot be used.
+/// The failure a failed model load is: memory, an engine process that would not start, or a
+/// model that cannot be used.
 fn load_failure(e: &anyhow::Error) -> ModelFailure {
     match e.downcast_ref::<oxi_whisper::Error>() {
         Some(oxi_whisper::Error::OutOfMemory) => ModelFailure::OutOfMemory,
+        Some(oxi_whisper::Error::Start(_)) => ModelFailure::EngineStart,
         _ => ModelFailure::Bad,
     }
+}
+
+/// The worker process could not be started: not a GPU failure, so no CPU retry and no pin.
+fn start_failed(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<oxi_whisper::Error>(),
+        Some(oxi_whisper::Error::Start(_))
+    )
+}
+
+/// The recording is longer than the worker takes; the worker was not touched.
+fn was_too_long(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<oxi_whisper::Error>(),
+        Some(oxi_whisper::Error::TooLong)
+    )
 }
 
 fn was_cancelled(e: &anyhow::Error) -> bool {
@@ -101,17 +126,21 @@ fn was_cancelled(e: &anyhow::Error) -> bool {
     )
 }
 
-impl Recognizer for Engine {
+impl Recognizer for Client {
     fn info(&self) -> &LoadInfo {
-        Engine::info(self)
+        Client::info(self)
+    }
+
+    fn alive(&self) -> bool {
+        Client::is_alive(self)
     }
 
     fn set_advanced(&mut self, adv: &Advanced) {
-        Engine::set_advanced(self, adv);
+        Client::set_advanced(self, adv);
     }
 
     fn set_token_times(&mut self, on: bool) {
-        Engine::set_token_times(self, on);
+        Client::set_token_times(self, on);
     }
 
     fn transcribe(
@@ -121,12 +150,12 @@ impl Recognizer for Engine {
         prompt: &str,
         hooks: Hooks<'_>,
     ) -> anyhow::Result<Transcript> {
-        Ok(Engine::transcribe_with(
+        Ok(Client::transcribe(
             self,
             samples,
             language,
             prompt,
-            Some(hooks.progress),
+            hooks.progress,
             hooks.cancel,
         )?)
     }
@@ -143,9 +172,13 @@ pub fn spawn(
     thread::Builder::new()
         .name("whisper".into())
         .spawn(move || {
+            // The model lives in a child process that ends with the `Client`: the daemon itself
+            // never loads ggml or a GPU driver.
             let load =
-                |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Engine> {
-                    Ok(Engine::load_with(path, choice, adv)?)
+                |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Client> {
+                    let child =
+                        child::start_worker().map_err(|e| oxi_whisper::worker::start_error(&e))?;
+                    Ok(Client::load(child, path, choice, adv)?)
                 };
             let mut worker = Worker::new(load, inbox, layout, phase);
             while let Some(cmd) = worker.next_cmd(&rx) {
@@ -156,6 +189,8 @@ pub fn spawn(
 
 /// `Status.backend` while no model is loaded (the coordinator's value before the first load).
 pub(super) const NO_BACKEND: &str = "none";
+/// Why the GPU is off after its engine process stopped twice in one job.
+const GPU_DIED_TWICE: &str = "the GPU engine process stopped twice";
 /// How long a model only a test asked for stays with no further test request.
 const TEST_MODEL_IDLE: Duration = Duration::from_secs(60);
 
@@ -256,7 +291,25 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         }
     }
 
+    /// One command. The machine counts a model loaded until it is told otherwise, so a command that
+    /// leaves no dictation model in memory (a Config that changes flash attention, a test of another
+    /// model, an engine that died or was killed) ends with `Event::ModelDropped`, whatever path
+    /// emptied the place: the next key-down then preloads instead of the job loading after the
+    /// key-up. An explicit Unload, a test model's idle end and a delete are the machine's own and say
+    /// nothing (a delete tells `ModelFailed`).
     fn handle(&mut self, cmd: WhisperCmd) {
+        let ordered = matches!(
+            cmd,
+            WhisperCmd::Unload | WhisperCmd::TestDone | WhisperCmd::DeleteModel { .. }
+        );
+        let held = self.holds_dictation_model();
+        self.run_cmd(cmd);
+        if held && !ordered && !self.holds_dictation_model() {
+            let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
+        }
+    }
+
+    fn run_cmd(&mut self, cmd: WhisperCmd) {
         match cmd {
             WhisperCmd::UseModel(id) => {
                 self.adopt_test_model();
@@ -424,10 +477,14 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         result
     }
 
+    /// A dictation model (not a test's) is in memory: what the machine counts as loaded.
+    fn holds_dictation_model(&self) -> bool {
+        self.loaded.is_some() && !self.test_loaded
+    }
+
     fn unload(&mut self) {
+        // The child exits with its model: its memory, its GPU device and its driver DLLs go.
         self.loaded = None;
-        // The pages the model touched stay resident (about 100 MB) until the system needs them.
-        oxi_platform::os::trim_working_set();
         self.test_loaded = false;
         self.send_backend(NO_BACKEND.into());
         // A pinned CPU fallback still holds for the next load: keep saying so (no
@@ -530,7 +587,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             why: match failure {
                 ModelFailure::Missing => TestFailure::ModelMissing,
                 ModelFailure::Bad => TestFailure::ModelBad,
-                ModelFailure::OutOfMemory => TestFailure::Failed,
+                ModelFailure::OutOfMemory | ModelFailure::EngineStart => TestFailure::Failed,
             },
         };
         if let Err(failure) = self.ensure_loaded(None) {
@@ -652,7 +709,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             Ok(Err(failure)) | Err(failure) => Err(match failure {
                 ModelFailure::Missing => TestFailure::ModelMissing,
                 ModelFailure::Bad => TestFailure::ModelBad,
-                ModelFailure::OutOfMemory => TestFailure::Failed,
+                ModelFailure::OutOfMemory | ModelFailure::EngineStart => TestFailure::Failed,
             }),
         }
     }
@@ -689,7 +746,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         let adv = self.cfg.model.advanced.clone();
         let engine = match (self.load)(&model.path, &choice, &adv) {
             Ok(engine) => engine,
-            Err(e) if choice != DeviceChoice::Cpu => {
+            Err(e) if choice != DeviceChoice::Cpu && !start_failed(&e) => {
                 tracing::warn!("model load on the GPU failed ({e:#}), retrying on CPU");
                 reason = Some(e.to_string());
                 (self.load)(&model.path, &DeviceChoice::Cpu, &adv).map_err(|e| {
@@ -719,6 +776,10 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         if let Some(w) = &warning {
             tracing::warn!("{}", strings::engine_warning(w));
+        }
+        // The named GPU is not in the list the daemon holds: ask a child again at the next call.
+        if matches!(warning, Some(EngineWarning::GpuNotFound { .. })) {
+            child::forget_devices();
         }
         self.cpu_reason = reason;
         self.loaded = Some(engine);
@@ -875,31 +936,82 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// `Ok(None)` is a whisper failure, `Err` no model to run.
     fn recognise(&mut self, samples: &[f32]) -> Result<Option<Transcript>, ModelFailure> {
         self.ensure_loaded(None)?;
-        let transcript = match self.run(samples) {
-            Ok(t) => t,
-            Err(e) if was_cancelled(&e) => return Ok(None),
-            Err(e) => {
+        let mut respawned = false;
+        let transcript = loop {
+            let e = match self.run(samples) {
+                Ok(t) => break t,
+                Err(e) => e,
+            };
+            if was_cancelled(&e) {
+                // A worker killed for ignoring the cancel is not kept for the next job.
+                if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
+                    self.loaded = None;
+                }
+                return Ok(None);
+            }
+            // Not the engine's fault, and nothing was sent: it stays loaded, on its device.
+            if was_too_long(&e) {
+                tracing::warn!("recording too long for the speech engine");
+                return Ok(None);
+            }
+            // A child that died or was killed (ggml-vulkan exits the process on a lost device, so
+            // the GPU's own failure often looks like this): one fresh child on the same device runs
+            // the job again. A second death on a GPU is the GPU's verdict: this job on CPU, then
+            // CPU until a config change. On the CPU the job fails.
+            if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
                 let on_gpu = self
                     .loaded
                     .take()
                     .is_some_and(|engine| engine.info().device.is_some());
+                if !respawned {
+                    respawned = true;
+                    tracing::warn!("the speech engine process died ({e:#}), starting a new one");
+                    self.ensure_loaded(None)?;
+                    continue;
+                }
                 if !on_gpu {
-                    tracing::warn!("transcription failed: {e:#}");
+                    tracing::warn!("transcription failed, the worker died again: {e:#}");
                     return Ok(None);
                 }
-                // ARCHITECTURE 11 item 25: this job again on CPU, then CPU until a config change.
-                tracing::warn!("transcription on the GPU failed ({e:#}), retrying on CPU");
-                self.ensure_loaded(Some(e.to_string()))?;
+                tracing::warn!("the GPU engine process stopped twice, retrying on CPU");
+                self.ensure_loaded(Some(GPU_DIED_TWICE.into()))?;
                 match self.run(samples) {
-                    Ok(t) => t,
+                    Ok(t) => break t,
                     Err(e) => {
                         tracing::warn!("transcription failed: {e:#}");
+                        self.drop_if_dead();
                         return Ok(None);
                     }
                 }
             }
+            let on_gpu = self
+                .loaded
+                .take()
+                .is_some_and(|engine| engine.info().device.is_some());
+            if !on_gpu {
+                tracing::warn!("transcription failed: {e:#}");
+                return Ok(None);
+            }
+            // ARCHITECTURE 11 item 25: this job again on CPU, then CPU until a config change.
+            tracing::warn!("transcription on the GPU failed ({e:#}), retrying on CPU");
+            self.ensure_loaded(Some(e.to_string()))?;
+            match self.run(samples) {
+                Ok(t) => break t,
+                Err(e) => {
+                    tracing::warn!("transcription failed: {e:#}");
+                    self.drop_if_dead();
+                    return Ok(None);
+                }
+            }
         };
         Ok(Some(transcript))
+    }
+
+    /// An engine whose process is gone is not kept for the next job.
+    fn drop_if_dead(&mut self) {
+        if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
+            self.loaded = None;
+        }
     }
 
     /// The `[text]` options for a clip of `samples`; nothing held (`can_hold` false).
@@ -1050,6 +1162,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         transcript
     }
 }
+
+pub(super) use child::{list_devices, refresh_devices};
 
 #[cfg(test)]
 mod tests;

@@ -41,6 +41,7 @@ notices! {
     ConfigAdjusted,
     MicSilence,
     OutOfMemory,
+    EngineStart,
     HistoryOn,
     FailedKept,
     Recovered,

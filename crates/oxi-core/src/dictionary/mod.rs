@@ -15,8 +15,6 @@
 //! of a Cyrillic letter is therefore "other", and Cyrillic runs are split and counted
 //! the same way whisper.cpp does it, not the way a Unicode-aware tokenizer would.
 
-use std::sync::OnceLock;
-
 mod suggest;
 
 pub use suggest::{Suggestion, suggest};
@@ -39,10 +37,10 @@ struct Vocab {
     max_len: usize,
 }
 
-/// The vocab, parsed once from [`VOCAB_FILE`].
-fn vocab() -> &'static Vocab {
-    static VOCAB: OnceLock<Vocab> = OnceLock::new();
-    VOCAB.get_or_init(|| {
+impl Vocab {
+    /// Parsed from [`VOCAB_FILE`]. About 0.4 MB while it lives, so it is built when a token count
+    /// is asked for and dropped after it: a daemon waiting in the tray does not hold it.
+    fn parse() -> Self {
         let mut tokens = Vec::with_capacity(51_000);
         let mut rest = VOCAB_FILE;
         while let Some((&len, tail)) = rest.split_first() {
@@ -53,8 +51,8 @@ fn vocab() -> &'static Vocab {
             rest = tail;
         }
         let max_len = tokens.iter().map(|t| t.len()).max().unwrap_or(0);
-        Vocab { tokens, max_len }
-    })
+        Self { tokens, max_len }
+    }
 }
 
 /// C-locale `isspace`: space, \t, \n, \v, \f, \r.
@@ -96,7 +94,10 @@ fn next_word_len(b: &[u8]) -> usize {
 /// Tokens `text` takes in the multilingual vocab, as `whisper_tokenize` counts them.
 #[must_use]
 pub fn token_count(text: &str) -> usize {
-    let vocab = vocab();
+    count_in(&Vocab::parse(), text)
+}
+
+fn count_in(vocab: &Vocab, text: &str) -> usize {
     let mut count = 0;
     let mut rest = text.as_bytes();
     while !rest.is_empty() {
@@ -141,6 +142,8 @@ pub fn build_prompt<'a>(lines: impl IntoIterator<Item = &'a str>) -> Prompt {
         tokens: 0,
         dropped: Vec::new(),
     };
+    // Parsed at the first non-blank line, once for the whole prompt.
+    let mut vocab = None;
     for (i, line) in lines.into_iter().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -149,7 +152,7 @@ pub fn build_prompt<'a>(lines: impl IntoIterator<Item = &'a str>) -> Prompt {
         if prompt.dropped.is_empty() {
             let sep = if prompt.text.is_empty() { "" } else { ", " };
             let candidate = format!("{}{sep}{line}", prompt.text);
-            let tokens = token_count(&candidate);
+            let tokens = count_in(vocab.get_or_insert_with(Vocab::parse), &candidate);
             if tokens <= BUDGET {
                 prompt.text = candidate;
                 prompt.tokens = tokens;

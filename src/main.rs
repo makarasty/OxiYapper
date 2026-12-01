@@ -69,6 +69,11 @@ fn main() {
             oxi_core::audio::SAMPLE_RATE,
         ));
     }
+    // Whisper runs in a child of the daemon, so ggml and the GPU drivers never load into it.
+    if args.first().map(String::as_str) == Some(oxi_whisper::worker::CHILD_ARG) {
+        let list = args.get(1).map(String::as_str) == Some(oxi_whisper::worker::LIST_ARG);
+        std::process::exit(oxi_whisper::worker::child_main(list));
+    }
     // The watchdog of an update, started by the daemon that installed it from the replaced exe.
     #[cfg(windows)]
     if args.first().map(String::as_str) == Some(daemon::WATCH_ARG) {

@@ -1,6 +1,6 @@
 # OxiYapper spec
 
-Hold a hotkey, speak, release: the text appears in the focused field. Local whisper.cpp on GPU, no cloud, no AI post-processing. Windows, macOS, Linux.
+Hold a hotkey, speak, release: the text appears in the focused field. Local whisper.cpp on GPU by default; cloud engines and model-based text correction only when the person turns them on (round 6). Windows, macOS, Linux.
 
 Status: decisions from the owner interview (2026-11-06). Open items are marked OPEN.
 
@@ -119,8 +119,21 @@ All measured against the 8 owner reference phrases before becoming defaults.
 - The model can be loaded at start. Off by default.
 - Home shows the speech rate (see History).
 
+## Decided in round 6 (2026-11-30)
+
+Owner goal: the app may stay running all day because it costs next to nothing while idle (RAM and processor time are the scarce resources), starts recording at once on the hotkey, and matches the dictation built into the Claude app in quality, which it is meant to beat in convenience. Replaces "no cloud, no AI post-processing" above.
+
+- Cloud engines are allowed (owner: «все, что работает бесплатно, то и используем, во-первых, для бенчмарка, во-вторых, возможно, как движок приложения»): free ones first, also ones with a generous free tier behind an API key. Local stays the default; a cloud engine is off until the person turns it on, and turning it on shows plainly that the audio and text go to that third party and what it keeps. Only paths that break no terms of service; an open-source way that breaks nothing may be offered with that notice, the person decides.
+- API keys: several keys per provider, in an order the person sets (for example free keys of several family accounts first, a paid key last); a key that hits its quota or rate limit hands over to the next and comes back after its reset (the KINATKA Gemini key pool works this way). Keys per purpose (transcription, text correction, later translation). The keys screen must be clear and good-looking.
+- Text correction by a model (dictionary terms, punctuation, picking the best of several transcriptions): measured on the owner's recordings first, with a gallery of small local models and cloud ones (Gemini and the like); it ships as a setting, off by default, when it measurably cuts errors.
+- Several passes, two models, picking the best version: allowed. The extra delay after key-up is a person-friendly setting; the owner accepts 1-2 s more for better text («Главное качество»).
+- Where the model waits between dictations (RAM, graphics memory only, freed at once, freed when a game or the graphics-memory budget needs it) is a setting that is easy to find and switch, with a recommendation; the default is picked from measurements.
+- Self-tuning (owner: «все настройки... должны умно рекомендоваться, сами меняться, если программа замечает какое-то странное поведение»): the app watches its own behaviour at no noticeable cost and recommends settings, and changes them itself when it sees a problem; it says what it changed. On by default, can be turned off; everything stays customisable by hand.
+- Development leaves no waste on disk: builds, scratch copies and bench outputs are cleaned up thoroughly (AGENTS.md rule 10).
+
 ## OPEN
 
+- Self-tuning and the round 5 rule "anything that changes the dictated text is off by default": may self-tuning switch on a text-changing setting by itself, or only recommend it?
 - Linux Wayland paste and hotkey path.
 - Test strategy and quality gates.
 - Architecture (module map, threads, IPC messages).

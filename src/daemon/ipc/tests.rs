@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use oxi_core::config::OverlayPosition;
 use oxi_core::device::DeviceChoice;
@@ -34,6 +34,8 @@ struct Fake {
     set_words: Mutex<Vec<Vec<oxi_core::history::Word>>>,
     /// History is on, so a file run goes past its start.
     file_on: AtomicBool,
+    /// How many settings windows connected (`settings_connected`).
+    connected: AtomicUsize,
 }
 
 impl Host for Fake {
@@ -50,6 +52,9 @@ impl Host for Fake {
     fn allow_foreground(&self, client: u32) -> io::Result<()> {
         let _ = self.calls.send(Call::Allow(client));
         Ok(())
+    }
+    fn settings_connected(&self) {
+        self.connected.fetch_add(1, Ordering::SeqCst);
     }
     fn devices(&self) -> Push {
         Push::Devices {
@@ -294,6 +299,7 @@ fn rig(tag: &str) -> Rig {
         probed_on: Mutex::new(Vec::new()),
         set_words: Mutex::new(Vec::new()),
         file_on: AtomicBool::new(false),
+        connected: AtomicUsize::new(0),
     });
     let pushes = Pushes::default();
     spawn(
@@ -1800,4 +1806,22 @@ fn a_stop_is_seen_while_progress_arrives_faster_than_the_poll() {
     assert!(matches!(end, Chunk::Stopped));
     assert!(started.elapsed() < Duration::from_millis(150));
     feeder.join().unwrap();
+}
+
+/// The GPU list is refreshed once per settings window session: at its Hello, not at each page
+/// open (a `ListDevices` only reads what is kept).
+#[test]
+fn a_settings_session_refreshes_the_gpu_list_once_at_its_hello() {
+    let rig = rig("gpurefresh");
+    let mut conn = settings(&rig);
+    let seen = || rig.host.connected.load(Ordering::SeqCst);
+    assert_eq!(seen(), 1);
+    for _ in 0..3 {
+        conn.send(&Request::ListDevices).unwrap();
+        assert!(matches!(
+            conn.recv::<Push>().unwrap(),
+            Some(Push::Devices { .. })
+        ));
+    }
+    assert_eq!(seen(), 1, "page opens do not refresh");
 }

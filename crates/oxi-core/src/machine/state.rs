@@ -351,6 +351,7 @@ impl State {
                 self.model = ModelStatus::Loaded;
                 self.model_for = Some(self.cfg.model.clone());
             }
+            Event::ModelDropped => self.model_dropped(&mut fx),
             Event::ModelFailed(_) if self.stale_load() => {
                 // A model no longer selected failed: nothing to tell, the new one may load.
                 self.model = ModelStatus::Unloaded;
@@ -787,6 +788,16 @@ impl State {
         fx.push(Effect::Preload);
     }
 
+    /// The worker lost the model the machine counted loaded: the next key-down (or the recording in
+    /// hand) loads it.
+    fn model_dropped(&mut self, fx: &mut Effects) {
+        if self.model == ModelStatus::Loaded {
+            self.model = ModelStatus::Unloaded;
+            self.model_for = None;
+            self.preload_for_recording(fx);
+        }
+    }
+
     /// After a stale load answer: the recording in progress needs the new model.
     fn preload_for_recording(&mut self, fx: &mut Effects) {
         if self.rec.is_some() {
@@ -1044,6 +1055,7 @@ fn model_notice(why: ModelFailure) -> Notice {
         ModelFailure::Missing => Notice::NoModel,
         ModelFailure::Bad => Notice::ModelBad,
         ModelFailure::OutOfMemory => Notice::OutOfMemory,
+        ModelFailure::EngineStart => Notice::EngineStart,
     }
 }
 
@@ -1058,6 +1070,7 @@ mod tests {
         assert_eq!(model_notice(ModelFailure::Missing), Notice::NoModel);
         assert_eq!(model_notice(ModelFailure::Bad), Notice::ModelBad);
         assert_eq!(model_notice(ModelFailure::OutOfMemory), Notice::OutOfMemory);
+        assert_eq!(model_notice(ModelFailure::EngineStart), Notice::EngineStart);
     }
 
     /// Every two-job state: `phase()` is the rule before the hold gap (oracle below), except a

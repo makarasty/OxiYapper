@@ -105,6 +105,39 @@ Needs M11-M14. Full QA checklist on all three OSes, README with install and perm
 
 Done when: every QA row passes on Windows, macOS and Linux X11; CI `ci-ok` is green on the tag; the release has artifacts, SHA256SUMS and attestations for every target.
 
+## Round 6 (2026-11-30): idle footprint and quality
+
+Order below. SPEC "Decided in round 6" is the owner's goal. Facts gathered on 2026-11-30 (chat "OxiYapper: idle footprint, quality, plan"): the owner's history holds 741 dictations, 149 min, all podlodka, from 2026-11-11 to 11-16, and only 1 was edited by hand, so there are no reference texts yet. The visible error rate on the owner's text is about the same for OxiYapper and the Claude app's dictation (0.68 vs 0.47 clear errors per 100 words, a difference that does not count with 16 vs 20 errors). The top error kind in both is English terms (Claude, main, worktree, edge cases, nginx, issues). The Claude app's dictation is probably Deepgram Nova-3 with key terms, but that is not confirmed.
+
+### R6.1 - Gold set and scoring bench
+Make a reference set without the owner's time (owner 2026-11-30: «Без меня: согласие движков»): 40-60 of the owner's recordings (short, medium and long, Russian with English terms); the reference text of each is what the strongest engines agree on word by word (ROVER over at least 3 engines, cloud ones included once their keys exist); a word they disagree on is marked unsure and scored apart. Known limit: an error all engines share is not seen. `OxiYapper bench` scores any engine or setting on it: word errors, English-term errors, delay after key-up, peak RAM and graphics memory. Results only as numbers, in `docs/research/` (no phrase text).
+Done when: the bench prints one table for turbo, turbo q5_0 and podlodka on the gold set, run twice with the same result.
+
+### R6.2 - Idle footprint
+Measured 2026-11-30 (release Vulkan build, portable copy, RTX 4070 SUPER): idle daemon 20 MB working set, 61.5 MB private, 0.05 % of one core, no Vulkan DLL; turbo loaded on Vulkan 38-115 MB working set (peak 1.13 GB while uploading), +1.8 GiB graphics memory, 2.4-4.6 s to load from the OS cache; podlodka +3.5 GiB, 2.8-4.3 s; transcription of 3 / 10 / 30 s clips 0.3 / 0.5 / 1.0 s with turbo. After an unload the graphics memory comes back, but the process keeps +58 MB private, +10 threads and +30 DLLs (vulkan-1, both drivers, third-party Vulkan layers), because ggml-vulkan keeps its device until exit (`ggml-vulkan.cpp:1954`); opening settings also loads Vulkan into the daemon (`src/daemon/ipc.rs:1548`, `list_devices`). Fix (owner OK 2026-11-30), built: the whisper worker child process of ARCHITECTURE section 8, which exits on unload. Measured after, same script and machine (portable copy, test pipe, `preload_at_start` on, `idle_unload_minutes` 1, turbo on Vulkan), release Vulkan builds before and after: daemon private memory idle 61.8 / 61.5 MB, loaded 2374.6 / 61.6 MB, after unload 119.9 / 61.5 MB; modules idle 53 / 53, loaded 83 / 53, after unload 83 / 53; `vulkan-1.dll` in the daemon after unload yes / no; threads after unload 35 / 24. The child holds the model: 1.6-1.8 GB graphics memory, 1.7-2.4 GB private, and it is gone about a minute after the last job (the idle limit), 0.12-0.14 s from the drop of the client to the exit. The settings window no longer loads Vulkan into the daemon (a settings window open: 57 modules, none a graphics driver; before 83). Load from spawn to loaded, `Client::load` of turbo on Vulkan, warm file cache: 2.3 s once, then 1.25-1.33 s (4 runs); an 11 s clip transcribes in 0.20-0.22 s through the child. The first dictation after an idle unload pays this load, as before. Not measured yet: cold load from disk (bench hashes the file first, `src/bench.rs`), processor speed on a quiet machine.
+Cut 2026-11-30 (after the owner saw ~150 MB in Task Manager, all of it the whisper child kept by `idle_unload_minutes = 0`): the child trims its working set after each reply when the model is on a GPU (private working set loaded 0.4 MB, after 10 jobs 0.6 MB, idle 1.6-2.0 MB, was 71-73 / 94-130 / 94-129 MB; interleaved A/B 6 rounds: no stable speed cost); the daemon's config watch blocks with no timeout (idle wakeups 31.7/s -> 0.24/s, CPU over 305 s 156 ms -> 0 ms, private working set 5.6 -> 4.5 MB). The 4.1 GB "commit" of the child is VRAM mapped into the process (ReBAR), not RAM.
+Then cut: what stays loaded after an unload, the load time (q5_0 turbo is 547 MiB against 1.5 GB), cold load from disk. Residency setting with a recommendation: in RAM, in graphics memory only, freed at once, freed when a full-screen game runs (`SHQueryUserNotificationState`) or the graphics-memory budget runs low (`IDXGIAdapter3::QueryVideoMemoryInfo` and its budget-change event, no polling). Transcribe while the person is still speaking (VAD pieces), so key-up waits only for the last piece.
+Done when: idle RAM and the key-up delay of each residency choice are measured before and after, in `docs/research/`; the settings row shows the recommendation.
+
+### R6.3 - More engines
+A second local engine for Russian, GigaAM v3 (MIT, ONNX, punctuation in the e2e variant), and cloud engines behind one engine interface: Deepgram Nova-3 with the dictionary as key terms, Soniox, ElevenLabs Scribe, Gemini audio, Google Speech-to-Text, OpenAI. Each is scored on the gold set first. Key pools per provider and purpose (SPEC round 6): ordered, free first, a key at its quota hands over to the next; keys stored with Windows DPAPI, never logged. Turning a cloud engine on shows who receives the audio.
+Done when: the gold-set table has a row per engine; a cloud engine off makes no network call (test); the key screen passes a blind test.
+
+### R6.4 - Combining and correction
+Several hypotheses (two engines, or two decodes) are merged by word voting (ROVER) or picked by a small model; correction by a local or cloud model limited to the dictionary terms and punctuation. The delay budget is a setting (default from measurements, owner accepts 1-2 s).
+Done when: the best combination beats the best single engine on the gold set by a margin above the run-to-run noise, within its delay budget, and is a setting that is off by default.
+
+### R6.5 - Self-tuning
+Watches residency churn, load times, graphics-memory pressure, how often dictation is used and the error signals, at no measurable idle cost (no polling timers); recommends settings and changes them itself with a note and an undo. On by default, one switch turns it off. Text-changing settings wait for the SPEC OPEN item.
+Done when: each rule has a pure test in `oxi-core`; idle processor time with it on equals that with it off.
+
+### R6.6 - Smaller history audio
+Store new recordings as FLAC (lossless, about half the size of wav); Opus as an option once the gold set shows it does not hurt recognition. Old wav entries are converted losslessly in the background. The documented entry format gains the new extension.
+Done when: Transcribe again and the Test page read FLAC entries; the history size drops by the measured share.
+
+### Deferred: dictionary from the owner's own text
+Proposal: suggest dictionary words from the English terms the person types (a folder of their text), since the errors seen on 2026-11-30 are mostly terms. Needs the owner's OK.
+
 ## Deferred from the UI-polish run (2026-11-10)
 
 - Win+V "user copy on top" via `SetHistoryItemAsContent`: needs a probe on a separate Windows account or VM, never the owner's machine (live clipboard tests evict real Win+V entries).
