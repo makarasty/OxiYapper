@@ -89,7 +89,9 @@ jobs:
   core:
     name: core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    # 2026-12-09: a Cargo.lock change misses the cache, and windows-latest then hit 5 min while saving
+    # the new cache after every step had passed (run 48313104866), which turned ci-ok red.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
