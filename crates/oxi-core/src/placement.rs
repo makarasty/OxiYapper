@@ -316,6 +316,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "byte counts of a few GB in a ratio"
+    )]
     fn the_need_follows_the_two_measured_models() {
         // 1.8 and 3.5 GiB measured; the factor stays within 5 % of both.
         let near = |got: u64, measured_gib: f64| {
