@@ -166,11 +166,17 @@ impl Placement {
     }
 }
 
-/// Auto's order of cards: discrete first, then integrated, each in ggml's order.
+/// The cards Auto may use, in ggml's order: the discrete ones, or the integrated ones when there
+/// is no discrete card (as `device::pick` always did). With a discrete card full, an integrated one
+/// is not a fallback: measured 2026-12-10, an AMD iGPU took 37 s per dictation clip of turbo where
+/// the RTX 4070 SUPER takes 0.4 s, and it draws on the RAM the owner wants spared.
 fn order(gpus: &[Gpu<'_>]) -> Vec<usize> {
-    let discrete = (0..gpus.len()).filter(|&i| !gpus[i].device.uma);
-    let integrated = (0..gpus.len()).filter(|&i| gpus[i].device.uma);
-    discrete.chain(integrated).collect()
+    let discrete: Vec<usize> = (0..gpus.len()).filter(|&i| !gpus[i].device.uma).collect();
+    if discrete.is_empty() {
+        (0..gpus.len()).collect()
+    } else {
+        discrete
+    }
 }
 
 /// Where the model goes. A named device or the processor is the person's choice and stands
@@ -432,23 +438,29 @@ mod tests {
     }
 
     #[test]
-    fn the_discrete_card_goes_first_and_the_integrated_one_takes_over_when_it_is_full() {
-        let devices = [dev("Vulkan0", true), dev("Vulkan1", false)];
+    fn an_integrated_card_is_used_only_when_there_is_no_discrete_one() {
+        let both = [dev("Vulkan0", true), dev("Vulkan1", false)];
         let auto = |m: [Option<VideoMemory>; 2]| {
-            run(&devices, &m, &[], None, TURBO, None, &DeviceChoice::Auto).device
+            run(&both, &m, &[], None, TURBO, None, &DeviceChoice::Auto).device
         };
         assert_eq!(auto([free(80), free(80)]), Some(1), "discrete first");
-        assert_eq!(
-            auto([free(80), free(10)]),
-            Some(0),
-            "the discrete one is full"
+        // The discrete card is full: the integrated one is no fallback (37 s a clip measured).
+        assert_eq!(auto([free(80), free(10)]), None);
+        let alone = run(
+            &both[..1],
+            &[free(80)],
+            &[],
+            None,
+            TURBO,
+            None,
+            &DeviceChoice::Auto,
         );
-        assert_eq!(auto([free(10), free(10)]), None);
+        assert_eq!(alone.device, Some(0));
     }
 
     #[test]
     fn measured_speed_picks_among_the_devices_that_fit() {
-        let devices = [dev("Vulkan0", false), dev("Vulkan1", true)];
+        let devices = [dev("Vulkan0", false), dev("Vulkan1", false)];
         let both = [free(110), free(110)];
         let go = |speeds: &[Option<f32>], cpu: Option<f32>| {
             run(
@@ -465,7 +477,7 @@ mod tests {
         assert_eq!(go(&[], None).device, Some(0));
         // The processor is not measured, the card is: the card.
         assert_eq!(go(&[Some(20.0)], None).device, Some(0));
-        // The integrated card measured faster than the discrete one.
+        // The second card measured faster than the first.
         let got = go(&[Some(10.0), Some(12.0)], None);
         assert_eq!((got.device, &got.why), (Some(1), &Why::GpuFaster));
         // The processor measured clearly faster than the best card.
@@ -512,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_card_without_room_is_not_picked_for_its_speed() {
-        let devices = [dev("Vulkan0", false), dev("Vulkan1", true)];
+        let devices = [dev("Vulkan0", false), dev("Vulkan1", false)];
         let got = run(
             &devices,
             &[free(10), free(110)],

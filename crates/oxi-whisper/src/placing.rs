@@ -174,14 +174,11 @@ mod tests {
         let (put, names) = decide(&devices(), &budgets(9 * GIB), TURBO, None, &none);
         assert_eq!(put.device, Some(0));
         assert_eq!(names[0].as_deref(), Some("NVIDIA GeForce RTX 4070 SUPER"));
-        // The integrated card's own free memory is not read (its dedicated slice is no measure).
-        let (put, _) = decide(&devices(), &budgets(GIB), TURBO, None, &none);
-        assert_eq!(
-            put.device,
-            Some(1),
-            "the integrated card still has the OS's offer"
-        );
+        // The discrete card is full of a game: the integrated one next to it is no fallback
+        // (measured 2026-12-10 under a real squeeze: turbo took 37 s a clip on the AMD iGPU).
         let only_discrete = &devices()[..1];
+        let (put, _) = decide(&devices(), &budgets(GIB), TURBO, None, &none);
+        assert_eq!(put.device, None);
         let (put, _) = decide(only_discrete, &budgets(GIB), TURBO, None, &none);
         assert_eq!(put.device, None);
         assert!(put.note().unwrap().contains("1024 MiB free"));
