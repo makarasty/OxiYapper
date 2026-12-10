@@ -36,3 +36,25 @@ pub fn reduced_motion() -> bool {
 pub const fn reduced_motion() -> bool {
     false
 }
+
+/// Gives this process's resident pages back to the OS now; each returns on its next use. Only
+/// Windows reports idle memory this way, so elsewhere it does nothing.
+#[cfg(target_os = "windows")]
+pub fn trim_working_set() {
+    os::trim_working_set();
+}
+
+/// Gives this process's resident pages back to the OS now; each returns on its next use. Only
+/// Windows reports idle memory this way, so elsewhere it does nothing.
+#[cfg(not(target_os = "windows"))]
+pub const fn trim_working_set() {}
+
+/// [`trim_working_set`] for the process's own memory only; the code mapped from files stays.
+#[cfg(target_os = "windows")]
+pub fn trim_private_pages() {
+    os::trim_private_pages();
+}
+
+/// [`trim_working_set`] for the process's own memory only; the code mapped from files stays.
+#[cfg(not(target_os = "windows"))]
+pub const fn trim_private_pages() {}

@@ -29,6 +29,46 @@ pub fn trim_working_set() {
     }
 }
 
+/// Gives back the pages that count as this process's own memory (heaps, stacks, the written
+/// pages of the exe and its DLLs) and keeps the code that is only mapped from files: Task
+/// Manager's "Memory" is the private working set, and the code a key-down runs then needs no
+/// page fault. `VirtualUnlock` on a page that is not locked removes it from the working set.
+pub fn trim_private_pages() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+        PAGE_EXECUTE_READ, PAGE_READONLY, VirtualQuery, VirtualUnlock,
+    };
+    let mut at = 0usize;
+    loop {
+        // SAFETY: an all-zero MEMORY_BASIC_INFORMATION is a valid out-parameter for the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid for the size passed; any address may be queried.
+        let got = unsafe {
+            VirtualQuery(
+                at as *const _,
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            return;
+        }
+        let read_only_image = info.Type == MEM_IMAGE
+            && info.Protect & (PAGE_READONLY | PAGE_EXECUTE | PAGE_EXECUTE_READ) != 0;
+        if info.State == MEM_COMMIT
+            && (info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE)
+            && !read_only_image
+        {
+            // SAFETY: a committed range of this process; the call only drops it from the working set.
+            unsafe { VirtualUnlock(info.BaseAddress, info.RegionSize) };
+        }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
+            return;
+        };
+        at = next;
+    }
+}
+
 /// Windows "Animation effects" is off.
 pub fn reduced_motion() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{

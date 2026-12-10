@@ -1234,4 +1234,53 @@ mod tests {
             }
         }
     }
+
+    /// R7.1: open to first sample on the real microphone with the process trimmed 50 ms before
+    /// the open (the daemon after its idle trim) and without, interleaved. Prints min / median /
+    /// max in microseconds; run alone with `--nocapture`. Audio is never written to disk.
+    #[test]
+    fn trimmed_start_latency_live() {
+        if std::env::var_os("OXI_MIC_TEST").is_none_or(|v| v != "1") {
+            eprintln!("skipped: set OXI_MIC_TEST=1");
+            return;
+        }
+        let _guard = crate::wav::SPOOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::wav::set_spool_dir(None);
+        let opts = Audio::default();
+        let (mut warm, mut trimmed, mut private) = (Vec::new(), Vec::new(), Vec::new());
+        for round in 0..44 {
+            for kind in 0..3 {
+                match kind {
+                    1 => crate::trim_working_set(),
+                    2 => crate::trim_private_pages(),
+                    _ => {}
+                }
+                if kind > 0 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let (c, took) = open_started(&opts, Instant::now());
+                drop(c);
+                thread::sleep(Duration::from_millis(300));
+                // The first rounds only load the drivers.
+                if round >= 4 {
+                    [&mut warm, &mut trimmed, &mut private][kind].push(took);
+                }
+            }
+        }
+        for (what, mut v) in [
+            ("warm        ", warm),
+            ("full trim   ", trimmed),
+            ("private trim", private),
+        ] {
+            v.sort_unstable();
+            eprintln!(
+                "key-down to first sample, {what}: min {:?} median {:?} max {:?}",
+                v[0],
+                v[v.len() / 2],
+                v[v.len() - 1]
+            );
+        }
+    }
 }

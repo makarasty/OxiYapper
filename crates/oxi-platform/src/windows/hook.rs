@@ -424,6 +424,81 @@ mod tests {
         assert!(own_key(key(a, true, false), &chord, held));
     }
 
+    /// R7.1 probe, run by hand: `cargo test -p oxi-platform --lib hook::tests::trim_probe -- --ignored
+    /// --nocapture`. Feeds the callback's own code a whole chord (no key is pressed, no hook is
+    /// installed) with the process trimmed before it and without, and prints the time of the
+    /// chord's last key-down, the one that ends in `ChordDown`.
+    #[test]
+    #[ignore = "timing probe for the idle trim: it prints, it asserts no speed"]
+    fn trim_probe() {
+        const WM_DOWN: usize = 0x0100;
+        const WM_UP: usize = 0x0101;
+        let chord =
+            Chord::parse(&["Ctrl".into(), "Alt".into(), "Shift".into(), "F24".into()]).unwrap();
+        let (tx, events) = mpsc::channel();
+        let (captured, _keep) = mpsc::channel();
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(State {
+                tracker: Tracker::new(chord),
+                phase: PhaseCell::default(),
+                capture_swallow: false,
+                on_event: tx,
+                on_captured: captured,
+            });
+        });
+        let key = |vk: u32, wparam: usize| {
+            let event = KBDLLHOOKSTRUCT {
+                vkCode: vk,
+                scanCode: 0,
+                flags: 0,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            let at = Instant::now();
+            on_key(&event, wparam);
+            at.elapsed()
+        };
+        let chord_keys = [0xA2, 0xA4, 0xA0, 0x87]; // LCtrl, LAlt, LShift, F24
+        let round = |trim: Option<fn()>| {
+            if let Some(trim) = trim {
+                trim();
+                thread::sleep(Duration::from_millis(50));
+            }
+            let total: Duration = chord_keys.iter().map(|&vk| key(vk, WM_DOWN)).sum();
+            assert_eq!(
+                events.try_recv(),
+                Ok(Event::ChordDown),
+                "the probe misses the path"
+            );
+            for &vk in chord_keys.iter().rev() {
+                key(vk, WM_UP);
+            }
+            while events.try_recv().is_ok() {}
+            total
+        };
+        for _ in 0..5 {
+            round(None);
+        }
+        let (mut warm, mut trimmed, mut private) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..40 {
+            warm.push(round(None));
+            trimmed.push(round(Some(super::super::trim_working_set)));
+            private.push(round(Some(super::super::trim_private_pages)));
+        }
+        let stat = |v: &mut Vec<Duration>| {
+            v.sort();
+            format!(
+                "min {:?} median {:?} max {:?}",
+                v[0],
+                v[v.len() / 2],
+                v[v.len() - 1]
+            )
+        };
+        eprintln!("chord, 4 key-downs, warm   : {}", stat(&mut warm));
+        eprintln!("chord, 4 key-downs, full trim   : {}", stat(&mut trimmed));
+        eprintln!("chord, 4 key-downs, private trim: {}", stat(&mut private));
+    }
+
     // Live: needs OXI_HOOK_TEST=1 and `--test-threads=1`; injects F13 chords and a swallowed Esc.
     #[test]
     fn start_blocker_sent_inside_the_callback_reenters_it_safely() {
