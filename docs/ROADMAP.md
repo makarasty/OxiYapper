@@ -138,6 +138,40 @@ Done when: Transcribe again and the Test page read FLAC entries; the history siz
 ### Deferred: dictionary from the owner's own text
 Proposal: suggest dictionary words from the English terms the person types (a folder of their text), since the errors seen on 2026-11-30 are mostly terms. Needs the owner's OK.
 
+## Round 7 (2026-12-10): near-zero idle, GPU-first quality
+
+SPEC "Decided in round 7" is the goal. Baseline: the release Vulkan build of 2026-11-30 (R6.2 numbers above). Pieces R7.1-R7.4 touch different code and run in parallel; R7.5-R7.7 follow.
+
+### R7.0 - Footprint harness and baseline
+`scripts/bench-footprint.ps1`: runs a portable copy of a given exe in the project's git-ignored `tmp/`, measures idle (private working set, commit, threads, modules, processor time over 60 s), model load (time, child memory, graphics memory), a dictation's delay after key-up through a test path (no real keys), and after-unload; three runs, median and spread, JSON plus a markdown row.
+Done when: the baseline exe and the new exe each have a row from the same command in `docs/research/`.
+
+### R7.1 - Idle daemon near 1 MB
+Trim the daemon's working set once it is idle, find and cut what holds its ~60 MB commit, keep recording start as fast as before (measured).
+Done when: R7.0 shows the idle private working set and commit before and after, and the start latency is not worse.
+
+### R7.2 - Graphics-memory-aware placement
+Before a load, read the OS graphics memory budget of the adapter (`IDXGIAdapter3::QueryVideoMemoryInfo`); a model that does not fit runs on the processor (or its compact twin on disk); a budget drop while a loaded model is idle frees it (budget-change event, no polling). Measured per-device speed decides when both fit. The pure rule is in `oxi-core` with tests.
+Done when: the rule's tests pass; on this machine a forced small budget picks the processor and says why.
+
+### R7.3 - Transcribe while speaking
+Pieces cut at pauses go to the worker during the recording; key-up waits only for the last piece. earshot 2.0 replaces 1.2 here (its VAD is the cutter). Scored on the consensus set against whole-clip decoding.
+Done when: the bench shows key-up delay and word errors for both; it is on by default only if the word errors are not worse.
+
+### R7.4 - Dependencies and legacy
+Lockfile update, one decoder where two do the same job, MSRV, build warnings, the open test findings.
+Done when: `cargo update` leaves nothing behind but dated holds, and the findings it covers are closed.
+
+### R7.5 - Honest quality reference
+A gold set whose reference includes at least one engine outside the whisper large-v3 family (a free cloud tier, once the owner adds a key) and at least four models, so the scored one is left out of its own reference. Then: best default model for a free graphics card, compact twins, several passes combined (R6.4).
+Done when: one table ranks the models and the combination on it, run twice with the same result.
+
+### R7.6 - Numbers in the README
+The R7.0 and R7.5 tables, before against after, with the command that reproduces each; comparisons with other apps only where measured here or published by them, marked which.
+
+### R7.7 - Ship
+Review, scoped checks, merge, push, CI green, prerelease, the owner's installed copy updated, scratch removed.
+
 ## Deferred from the UI-polish run (2026-11-10)
 
 - Win+V "user copy on top" via `SetHistoryItemAsContent`: needs a probe on a separate Windows account or VM, never the owner's machine (live clipboard tests evict real Win+V entries).

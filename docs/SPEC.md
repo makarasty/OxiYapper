@@ -131,6 +131,15 @@ Owner goal: the app may stay running all day because it costs next to nothing wh
 - Self-tuning (owner: «все настройки... должны умно рекомендоваться, сами меняться, если программа замечает какое-то странное поведение»): the app watches its own behaviour at no noticeable cost and recommends settings, and changes them itself when it sees a problem; it says what it changed. On by default, can be turned off; everything stays customisable by hand.
 - Development leaves no waste on disk: builds, scratch copies and bench outputs are cleaned up thoroughly (AGENTS.md rule 10).
 
+## Decided in round 7 (2026-12-10)
+
+Owner goal, in the owner's words: the app sits in autostart and is not felt («жрало минимальнейшее количество оперативной памяти... прям 1 мегабайт или что-то в духе такого»); two keys load the model with as little extra RAM as possible and transcribe with the best quality available («можно проходиться несколько раз разными моделями»); the machine's RAM and processor are loaded, the graphics card is usually free, so the work goes there. For another person: graphics card busy but graphics memory free, use the graphics memory; graphics memory short, use the processor; the faster of the two on that machine wins («что лучше, на каждом устройстве, насколько оно быстро там и там»).
+
+- Idle target: the daemon's "Memory" in Task Manager (private working set) as close to 1 MB as Windows allows, with no slower start of a recording. Measured by a script anyone can rerun.
+- Where the model runs is decided per load from the graphics memory budget the OS reports and the measured speed of each device on this machine; the person still can pin a device.
+- Libraries are kept current; held-back majors are upgraded or carry a dated reason (owner: «уйти от legacy... не против отрефакторить все»).
+- Every speed, memory or quality claim in the README is reproducible by a documented command and is the base for the next optimisation.
+
 ## OPEN
 
 - Self-tuning and the round 5 rule "anything that changes the dictated text is off by default": may self-tuning switch on a text-changing setting by itself, or only recommend it?
