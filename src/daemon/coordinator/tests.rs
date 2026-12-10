@@ -2687,8 +2687,12 @@ fn a_carried_part_is_deleted_not_filed_when_saving_is_turned_off() {
         HistoryCmd::Save { carried, cfg, .. } if !cfg.enabled => Some(carried),
         _ => None,
     });
-    assert_eq!(carried, Some(vec![part]), "the worker deletes it");
+    assert_eq!(carried, Some(vec![part.clone()]), "the worker deletes it");
     assert!(rig.c.carried_spools.is_empty());
+    // Taken in the worker's place: left waiting, the next test's `temp` takes it and deletes the
+    // file while this test's folder is being removed, and that removal then fails on Windows
+    // and leaves `oxi-dhist-coord-carry-off-<pid>/<day>` behind.
+    assert!(oxi_platform::wav::spool_take(&part));
 }
 
 /// Turns saving off while job 1, which carries the first part, is still in whisper.
