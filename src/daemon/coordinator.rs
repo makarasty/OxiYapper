@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -23,8 +25,8 @@ use oxi_core::types::Millis;
 use oxi_core::{stats, strings};
 
 use super::cmd::{
-    AudioCmd, ChordHook, HistoryCmd, Inbox, IpcAsk, PasteCmd, SoundCmd, StatusReport, ToFile,
-    UiCmd, WhisperCmd, Workers,
+    AudioCmd, ChordHook, HistoryCmd, Inbox, IpcAsk, PasteCmd, SoundCmd, StatusReport, Streamed,
+    ToFile, UiCmd, WhisperCmd, Workers,
 };
 use super::stats::Recorder;
 
@@ -113,6 +115,14 @@ pub struct Coordinator<H> {
     capture: u64,
     /// Samples of stopped jobs, until whisper gets them.
     audio: HashMap<JobId, Vec<f32>>,
+    /// Pieces each capture sent to whisper while recording (ROADMAP R7.3), until its job's audio.
+    pieces_sent: HashMap<u64, usize>,
+    /// The capture each stopped job was recorded by, until its audio.
+    job_session: HashMap<JobId, u64>,
+    /// Jobs whose every piece went to whisper: their `Transcribe` asks only for the tail.
+    streamed: HashMap<JobId, Streamed>,
+    /// The flag each capture's pieces carry, set when they are of no use any more.
+    piece_drop: HashMap<u64, Arc<AtomicBool>>,
     /// The app in front at key-down, now: the exe name (`Input::foreground`). A field so a test
     /// can name an app without a window.
     foreground: Box<dyn Fn() -> String>,
@@ -219,6 +229,10 @@ impl<H: ChordHook> Coordinator<H> {
             pending: None,
             capture: 0,
             audio: HashMap::new(),
+            pieces_sent: HashMap::new(),
+            job_session: HashMap::new(),
+            streamed: HashMap::new(),
+            piece_drop: HashMap::new(),
             foreground: Box::new(|| {
                 use oxi_core::paste::Input;
                 oxi_platform::os::input::Keyboard.foreground().app
@@ -380,12 +394,13 @@ impl<H: ChordHook> Coordinator<H> {
                 spool,
                 voiced_ms,
                 levels,
+                pieces,
+                tail,
             } => {
-                if let Some(levels) = levels {
-                    self.levels.insert(job, levels);
-                }
+                self.claim_pieces(job, levels, pieces, tail);
                 self.job_audio(job, samples, spool, Millis(voiced_ms), now);
             }
+            Inbox::Piece { session, samples } => self.piece(session, samples),
             // A job merged into a longer dictation: whatever whisper made of it is not used. Its
             // audio may still wait for the merge.
             Inbox::Transcribed { job, .. } if self.state.superseded(job).is_none() => {}
@@ -485,6 +500,9 @@ impl<H: ChordHook> Coordinator<H> {
             self.failed.clear();
         }
         if let Event::JobAudioEmpty { job, why } = event {
+            if let Some(session) = self.job_session.remove(&job) {
+                self.pieces_sent.remove(&session);
+            }
             // A broken capture (kept as failed) or a quiet word under the gate kept what it
             // streamed: file it now, not at the next config pass. Also when the earlier parts
             // of the dictation go on without it.
@@ -653,6 +671,7 @@ impl<H: ChordHook> Coordinator<H> {
             self.held.remove(&j);
             self.levels.remove(&j);
             self.held_copy.remove(&j);
+            self.streamed.remove(&j);
             // Its profile too: it ends here, with no paste and no `no_text` (review d04 #3).
             self.profiles.remove(&j);
             voiced += self.spoken.remove(&j).map_or(0, |(_, v)| v.0);
@@ -1010,6 +1029,8 @@ impl<H: ChordHook> Coordinator<H> {
     fn drop_job(&mut self, job: JobId) {
         self.profiles.remove(&job);
         self.audio.remove(&job);
+        self.drop_pieces(self.session_of(job));
+        self.streamed.remove(&job);
         self.text.remove(&job);
         self.held_copy.remove(&job);
         let words = self.words.remove(&job).unwrap_or_default();
@@ -1026,6 +1047,8 @@ impl<H: ChordHook> Coordinator<H> {
     /// A cancelled recording is kept: its audio goes to the history as an entry with no text.
     fn keep_cancelled(&mut self, job: JobId) {
         self.profiles.remove(&job);
+        self.drop_pieces(self.session_of(job));
+        self.streamed.remove(&job);
         self.spoken.remove(&job);
         self.levels.remove(&job);
         if let Some(samples) = self.audio.remove(&job) {
@@ -1060,6 +1083,11 @@ impl<H: ChordHook> Coordinator<H> {
             Effect::StartCapture => {
                 self.capture += 1;
                 let session = self.capture;
+                // Counts of captures no job will claim (discarded, cancelled) go.
+                let mut claimed: HashSet<u64> = self.job_session.values().copied().collect();
+                self.pieces_sent.retain(|s, _| claimed.contains(s));
+                claimed.extend(self.streamed.values().map(|s| s.session));
+                self.piece_drop.retain(|s, _| claimed.contains(s));
                 // The microphone first: the profile asks the OS for the app in front (d11).
                 let pressed = self.hook.take_pressed();
                 send(&self.workers.audio, AudioCmd::Start { session, pressed });
@@ -1068,17 +1096,26 @@ impl<H: ChordHook> Coordinator<H> {
             }
             Effect::StopCapture(job) => {
                 tracing::info!(?job, "recording stopped");
+                self.job_session.insert(job, self.capture);
                 self.stop_profile(job);
                 send(&self.workers.audio, AudioCmd::Stop(job));
             }
             Effect::DiscardCapture => {
                 tracing::info!("recording discarded");
+                self.drop_pieces(Some(self.capture));
                 send(&self.workers.audio, AudioCmd::Discard);
             }
             // Nothing to do yet: the job may still be given back; `Merge` names what ends. Until
             // then `no_text` keeps its audio.
             Effect::Supersede(_) => {}
             Effect::Merge { ref from, into } => {
+                // The joined dictation runs whole: no piece of any of its parts is used. A
+                // continuation not stopped yet is the capture running now.
+                let into_session = self.session_of(into).unwrap_or(self.capture);
+                self.drop_pieces(Some(into_session));
+                for &part in from {
+                    self.drop_pieces(self.session_of(part));
+                }
                 self.merges.insert(into, from.clone());
             }
             Effect::DropJob(job) => self.drop_job(job),
@@ -1171,8 +1208,76 @@ impl<H: ChordHook> Coordinator<H> {
         self.profiles.insert(job, profile);
     }
 
+    /// Keeps `job`'s loudness numbers. Its capture cut `pieces` and left `tail`: when every piece
+    /// reached whisper (each is sent before the job's audio, on the same inbox), the job asks
+    /// only for the tail. A continued dictation (hold gap) is its parts' audio joined: whole
+    /// again. Called before the job's audio is in, which may send the job to whisper at once.
+    fn claim_pieces(
+        &mut self,
+        job: JobId,
+        levels: Option<oxi_core::audio::Levels>,
+        pieces: usize,
+        tail: Option<Vec<f32>>,
+    ) {
+        if let Some(levels) = levels {
+            self.levels.insert(job, levels);
+        }
+        let Some(session) = self.job_session.remove(&job) else {
+            return;
+        };
+        let sent = self.pieces_sent.remove(&session).unwrap_or(0);
+        if pieces > 0 && sent == pieces && !self.merges.contains_key(&job) {
+            let tail = tail.unwrap_or_default();
+            let streamed = Streamed {
+                session,
+                pieces,
+                tail,
+            };
+            self.streamed.insert(job, streamed);
+        }
+    }
+
+    /// A piece of capture `session` (ROADMAP R7.3) goes to whisper with the profile of its
+    /// recording; a capture with no profile left (discarded, cancelled) sends nothing.
+    fn piece(&mut self, session: u64, samples: Vec<f32>) {
+        let job = self.job_session.iter().find(|(_, s)| **s == session);
+        let profile = match job {
+            Some((job, _)) => self.profiles.get(job).cloned(),
+            None if session == self.capture => self.next_profile.clone(),
+            None => None,
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        *self.pieces_sent.entry(session).or_default() += 1;
+        let profile = Box::new(profile);
+        let dropped = Arc::clone(self.piece_drop.entry(session).or_default());
+        let cmd = WhisperCmd::Piece {
+            session,
+            samples,
+            profile,
+            dropped,
+        };
+        send(&self.workers.whisper, cmd);
+    }
+
+    /// The capture `job` was recorded by, while the coordinator still knows it.
+    fn session_of(&self, job: JobId) -> Option<u64> {
+        let streamed = self.streamed.get(&job).map(|s| s.session);
+        self.job_session.get(&job).copied().or(streamed)
+    }
+
+    /// The pieces of capture `session` are of no use (cancelled, joined to a continuation):
+    /// whisper skips the ones still queued and stops the one it runs.
+    fn drop_pieces(&mut self, session: Option<u64>) {
+        if let Some(flag) = session.and_then(|s| self.piece_drop.remove(&s)) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     /// Sends the audio of `job` to whisper; the event when the job fails here.
     fn transcribe(&mut self, job: JobId) -> Option<Event> {
+        let streamed = self.streamed.remove(&job);
         let Some(samples) = self.audio.remove(&job) else {
             // Cannot happen (the machine waits for JobAudioReady); fail the job, not the machine.
             self.spoken.remove(&job);
@@ -1181,9 +1286,11 @@ impl<H: ChordHook> Coordinator<H> {
         };
         self.transcribing = Some(job);
         let queued = matches!(self.bar, Bar::Transcribing(_));
+        // A streamed job's whisper run is its tail: the bar and the learned speed go by that.
+        let decoded = streamed.as_ref().map_or(samples.len(), |s| s.tail.len());
         self.run = Some(Run {
             job,
-            audio_ms: samples.len() as u64 * 1000 / u64::from(oxi_core::audio::SAMPLE_RATE),
+            audio_ms: decoded as u64 * 1000 / u64::from(oxi_core::audio::SAMPLE_RATE),
             started: None,
             queued,
         });
@@ -1216,6 +1323,7 @@ impl<H: ChordHook> Coordinator<H> {
                 job,
                 samples,
                 profile: Box::new(profile),
+                streamed,
             },
         );
         None
@@ -1308,7 +1416,14 @@ impl<H: ChordHook> Coordinator<H> {
 
     fn send_config(&self) {
         let cfg = &self.active;
-        send(&self.workers.audio, AudioCmd::Config(cfg.audio.clone()));
+        let audio = oxi_core::config::Audio {
+            pieces: cfg
+                .model
+                .transcribe_while_speaking
+                .then_some(oxi_core::audio::PieceRule::DEFAULT),
+            ..cfg.audio.clone()
+        };
+        send(&self.workers.audio, AudioCmd::Config(audio));
         send(
             &self.workers.whisper,
             WhisperCmd::Config(Box::new(cfg.clone())),

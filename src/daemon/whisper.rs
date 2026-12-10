@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use oxi_core::audio::{self, AudioError};
-use oxi_core::config::{Advanced, Audio, Config, PasteMode};
+use oxi_core::config::{Advanced, Audio, Config, PasteMode, PromptSource};
 use oxi_core::device::DeviceChoice;
 use oxi_core::history::HistoryId;
 use oxi_core::ipc::{
@@ -31,7 +31,7 @@ use oxi_core::types::Language;
 use oxi_whisper::worker::Client;
 use oxi_whisper::{Cancel, LoadInfo, Transcript};
 
-use super::cmd::{Inbox, TestJob, WhisperCmd};
+use super::cmd::{Inbox, Streamed, TestJob, WhisperCmd};
 use super::io;
 use super::ipc::{Origin, Pushes};
 use crate::pipeline::{self, TextAssets};
@@ -85,6 +85,10 @@ enum Tap {
     None,
     /// A dictation: to the coordinator, and the run stops when every job is cancelled.
     Job(JobId),
+    /// A piece of a recording still going: no progress (the pill shows the recording); it stops
+    /// like a job when every job is cancelled, and when its flag says the recording was
+    /// cancelled or joined to a continuation.
+    Piece(std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// A recognition test: to the settings window as `TestProgress`.
     Test {
         id: u32,
@@ -238,6 +242,50 @@ struct Worker<R, L> {
     /// App or language models that failed to load since the last `Config`: the main model
     /// stands in without trying them again at every dictation (d04-fix 1).
     failed: Vec<String>,
+    /// The pieces of the recording being spoken, until its job (ROADMAP R7.3).
+    stream: Option<Stream>,
+    /// Text put after the dictionary in the prompt of the next run: the pieces before it.
+    carry: String,
+}
+
+/// The pieces of one recording decoded so far (ROADMAP R7.3), joined, until its job.
+struct Stream {
+    session: u64,
+    /// The model they ran on; a job on another model runs whole.
+    model: String,
+    transcript: Transcript,
+    pieces: usize,
+    /// Where the next piece starts in the job's clip: the pieces are that clip cut in order.
+    at_ms: u64,
+    /// Every piece so far was decoded.
+    ok: bool,
+}
+
+impl Stream {
+    /// Adds a piece's transcript, its times moved to where the piece sits in the clip (pause
+    /// punctuation and the held parts read them).
+    fn add(&mut self, mut t: Transcript) {
+        let at = self.at_ms;
+        for seg in &mut t.segments {
+            seg.t0.0 += at;
+            seg.t1.0 += at;
+            for w in &mut seg.words {
+                for m in [&mut w.t0, &mut w.t1].into_iter().flatten() {
+                    m.0 += at;
+                }
+            }
+        }
+        self.transcript.segments.extend(t.segments);
+    }
+
+    /// Whisper's text so far, the prompt context of the next piece.
+    fn text(&self) -> String {
+        self.transcript
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect()
+    }
 }
 
 /// Which of the user's text files a dictation uses; a test uses both.
@@ -277,6 +325,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             next_model: None,
             uses: Uses::ALL,
             failed: Vec::new(),
+            stream: None,
+            carry: String::new(),
         }
     }
 
@@ -397,39 +447,134 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 job,
                 samples,
                 profile,
-            } => self.dictate(job, &samples, &profile),
-            WhisperCmd::Config(cfg) => {
-                if MachineConfig::from(&*cfg).model != self.identity() {
-                    self.cpu_reason = None;
-                    if self.loaded.is_none() {
-                        self.report(None);
-                    }
-                }
-                // Flash attention is a context parameter: the next job loads the model again,
-                // but only when what it resolves to on the loaded device differs.
-                if let Some(engine) = &self.loaded {
-                    let on_gpu = engine.info().device.is_some();
-                    let resolved =
-                        |c: &Config| tuning::flash_attn(&c.model.advanced, on_gpu).unwrap_or(false);
-                    if resolved(&cfg) != resolved(&self.cfg) {
-                        self.loaded = None;
-                        self.loaded_for = None;
-                    }
-                }
-                self.cfg = *cfg;
-                self.assets = TextAssets::load(&self.layout);
-                // A new config may fix a model (re-downloaded, another device): try them again.
-                self.failed.clear();
-            }
+                streamed,
+            } => self.dictate(job, &samples, &profile, streamed.as_ref()),
+            WhisperCmd::Piece {
+                session,
+                samples,
+                profile,
+                dropped,
+            } => self.piece(session, &samples, &profile, dropped),
+            WhisperCmd::Config(cfg) => self.config(*cfg),
             WhisperCmd::ReloadAssets => self.assets = TextAssets::load(&self.layout),
         }
     }
 
+    /// A new active config.
+    fn config(&mut self, cfg: Config) {
+        if MachineConfig::from(&cfg).model != self.identity() {
+            self.cpu_reason = None;
+            if self.loaded.is_none() {
+                self.report(None);
+            }
+        }
+        // Flash attention is a context parameter: the next job loads the model again,
+        // but only when what it resolves to on the loaded device differs.
+        if let Some(engine) = &self.loaded {
+            let on_gpu = engine.info().device.is_some();
+            let resolved =
+                |c: &Config| tuning::flash_attn(&c.model.advanced, on_gpu).unwrap_or(false);
+            if resolved(&cfg) != resolved(&self.cfg) {
+                self.loaded = None;
+                self.loaded_for = None;
+            }
+        }
+        self.cfg = cfg;
+        self.assets = TextAssets::load(&self.layout);
+        // Pieces decoded before a new dictionary or model setting are not joined to a
+        // tail decoded after it: that job runs whole.
+        self.stream = None;
+        // A new config may fix a model (re-downloaded, another device): try them again.
+        self.failed.clear();
+    }
+
+    /// A piece of the recording of capture `session`, decoded while the person goes on speaking
+    /// (ROADMAP R7.3), with the text of its earlier pieces after the dictionary in the prompt.
+    /// A piece that fails (no model, a dead engine, a cancel) marks the recording: its job then
+    /// runs whole, and its failure is told there, once.
+    fn piece(
+        &mut self,
+        session: u64,
+        samples: &[f32],
+        profile: &Profile,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let model = self.usable(profile.model.clone());
+        let mut stream = match self.stream.take() {
+            Some(s) if s.session == session => s,
+            _ => Stream {
+                session,
+                model: model.clone(),
+                transcript: Transcript::default(),
+                pieces: 0,
+                at_ms: 0,
+                ok: true,
+            },
+        };
+        let started = Instant::now();
+        if stream.ok && stream.model == model && !dropped.load(Ordering::Acquire) {
+            self.tap = Tap::Piece(dropped);
+            self.carry = stream.text();
+            let got = self.with_profile(profile, &model, |w| w.recognise(samples));
+            self.carry.clear();
+            self.tap = Tap::None;
+            match got {
+                Ok(Some(t)) => stream.add(t),
+                _ => stream.ok = false,
+            }
+        } else {
+            stream.ok = false;
+        }
+        stream.pieces += 1;
+        let audio_ms = oxi_core::stats::audio_length(samples.len()).0;
+        stream.at_ms += audio_ms;
+        // Lengths only, never the text (AGENTS.md rule 5).
+        let took_ms = started.elapsed().as_millis();
+        let (piece, ok) = (stream.pieces, stream.ok);
+        tracing::info!(session, piece, ok, audio_ms, took_ms, "piece transcribed");
+        self.stream = Some(stream);
+    }
+
+    /// The transcript of a job: its pieces (decoded while it was spoken) and the tail, when every
+    /// piece came through on the model in use (`cfg.model.id` here); else the whole clip.
+    fn recognise_job(
+        &mut self,
+        samples: &[f32],
+        streamed: Option<&Streamed>,
+    ) -> Result<Option<Transcript>, ModelFailure> {
+        let stream = self.stream.take();
+        let Some((s, mut stream)) = streamed.zip(stream).filter(|(s, st)| {
+            st.ok
+                && st.session == s.session
+                && st.pieces == s.pieces
+                && st.model == self.cfg.model.id
+        }) else {
+            return self.recognise(samples);
+        };
+        if !s.tail.is_empty() {
+            self.carry = stream.text();
+            let tail = self.recognise(&s.tail);
+            self.carry.clear();
+            match tail? {
+                Some(t) => stream.add(t),
+                None => return Ok(None),
+            }
+        }
+        tracing::info!(pieces = s.pieces, "joined the pieces and the tail");
+        Ok(Some(stream.transcript))
+    }
+
     /// One dictation job, as its profile says; answers `Inbox::Transcribed`.
-    fn dictate(&mut self, job: JobId, samples: &[f32], profile: &Profile) {
+    fn dictate(
+        &mut self,
+        job: JobId,
+        samples: &[f32],
+        profile: &Profile,
+        streamed: Option<&Streamed>,
+    ) {
         self.tap = Tap::Job(job);
         let started = Instant::now();
-        let text = self.transcribe(samples, profile);
+        let text = self.transcribe(samples, profile, streamed);
         self.tap = Tap::None;
         // Lengths only, never the text (AGENTS.md rule 5).
         let audio_ms = oxi_core::stats::audio_length(samples.len()).0;
@@ -906,12 +1051,13 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         &mut self,
         samples: &[f32],
         profile: &Profile,
+        streamed: Option<&Streamed>,
     ) -> Result<Option<Transcribed>, ModelFailure> {
         self.adopt_test_model();
         let main = self.cfg.model.id.clone();
         let model = self.usable(profile.model.clone());
         let run = |w: &mut Self| {
-            Ok(w.recognise(samples)?.map(|t| {
+            Ok(w.recognise_job(samples, streamed)?.map(|t| {
                 let mut opts = profile.text.clone();
                 opts.clip_ms = Some(oxi_core::stats::audio_length(samples.len()).0);
                 // A held part needs a history entry to live in. This config waits for idle, so
@@ -1121,7 +1267,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             });
         }
         let mut progress = |percent: u8| match &tap {
-            Tap::None => {}
+            Tap::None | Tap::Piece(_) => {}
             Tap::Job(job) => {
                 let _ = inbox.send(Inbox::Progress { job: *job, percent });
             }
@@ -1135,17 +1281,19 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         // Every job cancelled leaves the phase Idle; a test only runs while it is Idle already. A
         // timing run stops for a dictation (it leaves Idle) and when the window stops it.
-        let is_job = matches!(self.tap, Tap::Job(_));
+        let is_job = matches!(self.tap, Tap::Job(_) | Tap::Piece(_));
         let timing = self.want_times;
         let stop = match &tap {
             Tap::Test { reply, .. } => reply.words_stop().cloned(),
+            Tap::Piece(dropped) => Some(dropped.clone()),
             _ => None,
         };
         let cancel = move || {
             let idle = phase.load() == Phase::Idle;
             let stopped = stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+            // `stopped` of a job is a piece whose recording was cancelled or joined.
             if is_job {
-                idle
+                idle || stopped
             } else {
                 timing && (!idle || stopped)
             }
@@ -1162,7 +1310,11 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         } else {
             ""
         };
-        let prompt = tuning::prompt(&self.cfg.model.advanced, dictionary);
+        let mut prompt = tuning::prompt(&self.cfg.model.advanced, dictionary);
+        // "None" is the person's choice of no prompt at all: no earlier text either.
+        if !self.carry.is_empty() && self.cfg.model.advanced.prompt_source() != PromptSource::None {
+            prompt = oxi_core::dictionary::piece_prompt(&prompt, &self.carry);
+        }
         let started = Instant::now();
         let transcript = engine.transcribe(samples, self.cfg.model.language, &prompt, hooks);
         if transcript.is_ok()

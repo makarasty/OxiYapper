@@ -118,6 +118,10 @@ pub struct Audio {
     pub meter_sensitivity_db: f32,
     pub channel: AudioChannel,
     pub vad_sensitivity: VadSensitivity,
+    /// Not in the file: the daemon sets it from `model.transcribe_while_speaking` for the capture,
+    /// which then cuts the recording into pieces while it goes on (ROADMAP R7.3).
+    #[serde(skip)]
+    pub pieces: Option<crate::audio::PieceRule>,
 }
 
 impl Audio {
@@ -177,9 +181,16 @@ impl Default for Audio {
             meter_sensitivity_db: 0.0,
             channel: AudioChannel::Mix,
             vad_sensitivity: VadSensitivity::Normal,
+            pieces: None,
         }
     }
 }
+
+/// Default of `model.transcribe_while_speaking`: off, because on the owner's History every piece
+/// rule that cut anything changed words against the whole-clip decode, and not for the better
+/// (bench of 2026-12-10, docs/research/bench-2026-12-10-streaming.md); the owner rule of round 5
+/// keeps a text-changing switch off by default.
+pub const TRANSCRIBE_WHILE_SPEAKING: bool = false;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -197,6 +208,9 @@ pub struct Model {
     pub unload_immediately: bool,
     /// Load the model when the daemon starts instead of at the first dictation.
     pub preload_at_start: bool,
+    /// Transcribe while the person speaks (ROADMAP R7.3): pieces cut at pauses go to whisper
+    /// during the recording, so key-up waits only for the last one.
+    pub transcribe_while_speaking: bool,
     /// Model per dictation language: a registry id or "custom". Empty means one model for all.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub by_language: BTreeMap<LanguageKey, String>,
@@ -215,6 +229,7 @@ impl Default for Model {
             idle_unload_minutes: 5,
             unload_immediately: false,
             preload_at_start: false,
+            transcribe_while_speaking: TRANSCRIBE_WHILE_SPEAKING,
             by_language: BTreeMap::new(),
             advanced: Advanced::default(),
         }

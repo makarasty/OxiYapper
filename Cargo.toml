@@ -41,10 +41,9 @@ lewton = "0.10.2"
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac"] }
 # lewton's own Ogg reader, used to check the Vorbis headers before lewton reads them.
 ogg = "0.9"
-# Held at 1.2 (2026-12-01): 2.0 ships a new model that scores the 300 Hz tones of the oxi-core
-# signal tests as silence (6 fail); HOLD_FRAMES and the thresholds in audio/trim.rs were measured
-# on 1.x and need re-measuring on real speech before the bump.
-earshot = "1.2"
+# 2.0 (2026-12-10) scores a bare tone as silence, so the gate tests use a made-up voice
+# (`audio::synthetic_voice`); HOLD_FRAMES was re-measured on real speech (audio/trim.rs).
+earshot = "2"
 nnnoiseless = "0.5"
 unicode-normalization = "0.1.26"
 windows-sys = "0.101"

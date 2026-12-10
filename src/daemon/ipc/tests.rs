@@ -1578,16 +1578,19 @@ fn a_file_run_stops_when_its_window_closes() {
     );
 }
 
-/// A 16 kHz mono wav of tone, a gap, tone: 1 s, 0.4 s, 1.6 s.
+/// A 16 kHz mono wav of speech, a gap, speech: 1 s, 0.4 s, 1.6 s (the made-up voice: earshot 2
+/// scores a bare tone as silence).
 fn tone_gap_tone(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("talk.wav");
-    let samples: Vec<f32> = (0..48_000_u32)
-        .map(|i| {
-            let quiet = (16_000..22_400).contains(&i);
-            if quiet {
+    let voice = oxi_core::audio::synthetic_voice(48_000, 0.2);
+    let samples: Vec<f32> = voice
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            if (16_000..22_400).contains(&i) {
                 0.0
             } else {
-                (i as f32 * 0.17).sin() * 0.5
+                s
             }
         })
         .collect();

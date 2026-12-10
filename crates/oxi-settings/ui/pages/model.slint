@@ -101,6 +101,8 @@ export global ModelState {
     in-out property <int> unload;
     // `model.preload_at_start` (hold item 41, candidate 10): loaded when the app starts.
     in-out property <bool> load-at-start;
+    // `model.transcribe_while_speaking` (ROADMAP R7.3): pieces go to whisper during the recording.
+    in-out property <bool> while-speaking;
     // The memory suggestion from the daily counts, on "Free memory after"; empty: none now.
     in property <string> memory-tip;
     // Model > Languages (`model.by_language`): a row per language with its own model, by name.
@@ -152,6 +154,7 @@ export global ModelState {
     callback gpu-picked(int);
     callback unload-picked(int);
     callback load-at-start-toggled(bool);
+    callback while-speaking-toggled(bool);
     // The memory suggestion's Apply (true) or Not now (false), and its "Check again".
     callback memory-suggestion(bool);
     callback memory-recheck();
@@ -1012,6 +1015,17 @@ export component ModelPage inherits VerticalLayout {
                             checked <=> ModelState.load-at-start;
                             toggled(on) => {
                                 ModelState.load-at-start-toggled(on);
+                            }
+                        }
+                        Divider { }
+                        ToggleRow {
+                            flat: true;
+                            icon: Icons.person-voice;
+                            title: @tr("Transcribe while I speak");
+                            info: @tr("Turns what you said into text at each pause while you keep talking, so the text is there right after you let go. Off: all of it is transcribed after you let go.");
+                            checked <=> ModelState.while-speaking;
+                            toggled(on) => {
+                                ModelState.while-speaking-toggled(on);
                             }
                         }
                     }

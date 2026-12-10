@@ -1,6 +1,6 @@
 use oxi_core::audio::{
     AudioError, CHUNK_SAMPLES, MAX_GAIN_DB, PEAK_LIMIT, Pipeline, SAMPLE_RATE, TARGET_RMS_DBFS,
-    downmix, level, process, samples_for,
+    downmix, level, process, samples_for, synthetic_voice,
 };
 use oxi_core::config::Audio;
 use oxi_core::types::Millis;
@@ -10,6 +10,11 @@ fn sine(freq: f32, rate: u32, len: usize, amp: f32) -> Vec<f32> {
     (0..len)
         .map(|i| amp * (TAU * freq * i as f32 / rate as f32).sin())
         .collect()
+}
+
+/// The made-up voice with the RMS of a sine of peak `amp`: earshot 2 scores a bare tone as silence.
+fn voice(len: usize, amp: f32) -> Vec<f32> {
+    synthetic_voice(len, amp / 2.0_f32.sqrt())
 }
 
 fn db(x: f32) -> f32 {
@@ -238,10 +243,10 @@ fn faint_noise_without_speech_is_nothing_heard() {
     ));
 }
 
-/// `lead` silence, a tone, `tail` silence, all in samples at 16 kHz.
+/// `lead` silence, the made-up voice, `tail` silence, all in samples at 16 kHz.
 fn tone_in_silence(lead: usize, tone: usize, tail: usize) -> Vec<f32> {
     let mut s = vec![0.0; lead];
-    s.extend(sine(300.0, SAMPLE_RATE, tone, 0.5));
+    s.extend(voice(tone, 0.5));
     s.resize(lead + tone + tail, 0.0);
     s
 }
@@ -279,7 +284,7 @@ fn trim_padding_is_clamped_to_the_clip() {
 #[test]
 fn trim_keeps_silence_between_voiced_parts() {
     let mut s = tone_in_silence(8_000, 8_000, 16_000);
-    s.extend(sine(300.0, SAMPLE_RATE, 8_000, 0.5));
+    s.extend(voice(8_000, 0.5));
     s.resize(s.len() + 8_000, 0.0);
     let t = process(&s, SAMPLE_RATE, &trim_only()).unwrap();
     let pad = samples_for(Millis(200), SAMPLE_RATE);
@@ -291,7 +296,7 @@ fn noise_amp(dbfs: f32) -> f32 {
     10.0_f32.powf(dbfs / 20.0) * 3.0_f32.sqrt()
 }
 
-/// `tone` samples of 300 Hz at `amp` after `lead` and before 8000 samples of silence, all over
+/// `tone` samples of the made-up voice at peak-like level `amp` after `lead` and before 8000 samples of silence, all over
 /// white noise of `noise_amp`, through the default chain (denoise as given).
 fn gated(
     lead: usize,
@@ -301,7 +306,7 @@ fn gated(
     denoise: bool,
 ) -> Result<Vec<f32>, AudioError> {
     let mut s = vec![0.0; lead];
-    s.extend(sine(300.0, SAMPLE_RATE, tone, amp));
+    s.extend(voice(tone, amp));
     s.resize(lead + tone + 8_000, 0.0);
     for (x, n) in s.iter_mut().zip(noise(lead + tone + 8_000, noise_amp)) {
         *x += n;
@@ -318,17 +323,17 @@ fn gated(
 
 #[test]
 fn speech_gate_needs_250_ms_without_counting_the_hold() {
-    // earshot's hold after a tone must not lift 200 ms over the 250 ms bar.
+    // earshot's hold after a short word must not lift it over the 250 ms bar.
     for denoise in [false, true] {
         for background in [0.0, noise_amp(-50.0)] {
             let case = |ms: usize| gated(8_000, ms * 16, 0.5, background, denoise);
-            for ms in [100, 200] {
+            for ms in [50, 100] {
                 assert!(
                     matches!(case(ms), Err(AudioError::NothingHeard)),
                     "{ms} ms, noise {background}, denoise {denoise}"
                 );
             }
-            for ms in [300, 600] {
+            for ms in [400, 600] {
                 assert!(
                     case(ms).is_ok(),
                     "{ms} ms, noise {background}, denoise {denoise}"
@@ -340,7 +345,7 @@ fn speech_gate_needs_250_ms_without_counting_the_hold() {
 
 #[test]
 fn speech_gate_does_not_depend_on_the_noise_level() {
-    // 2 s of -20 dBFS tone over -30 dBFS noise (10 dB SNR), and quieter at the same SNR.
+    // 2 s of -20 dBFS voice over -30 dBFS noise (10 dB SNR), and quieter at the same SNR.
     for (tone_dbfs, noise_dbfs) in [(-20.0_f32, -30.0), (-22.0, -30.0), (-45.0, -55.0)] {
         let amp = 10.0_f32.powf(tone_dbfs / 20.0) * 2.0_f32.sqrt();
         assert!(

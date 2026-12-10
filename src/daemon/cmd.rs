@@ -58,7 +58,12 @@ pub enum Inbox {
         voiced_ms: u64,
         /// The recording's loudness numbers, for its history entry.
         levels: Option<oxi_core::audio::Levels>,
+        /// `Inbox::Piece`s its capture sent, and the clip after them (`Recorded::tail`).
+        pieces: usize,
+        tail: Option<Vec<f32>>,
     },
+    /// Audio worker: a piece of the recording of capture `session` (`CaptureEvent::Piece`).
+    Piece { session: u64, samples: Vec<f32> },
     /// Audio worker: an event of the capture opened by `AudioCmd::Start { session }`. The
     /// coordinator drops it once a later capture started, so a stale `DeviceLost` cannot stop
     /// the next recording.
@@ -183,6 +188,13 @@ pub enum AudioCmd {
     Config(Audio),
 }
 
+/// What a job's capture sent as pieces: their number and the clip after them.
+pub struct Streamed {
+    pub session: u64,
+    pub pieces: usize,
+    pub tail: Vec<f32>,
+}
+
 /// Commands for the whisper worker.
 pub enum WhisperCmd {
     /// Load the model now (key-down), answer `ModelLoaded` or `ModelFailed`.
@@ -200,6 +212,19 @@ pub enum WhisperCmd {
         job: JobId,
         samples: Vec<f32>,
         profile: Box<Profile>,
+        /// The recording's pieces went to whisper while it was spoken: only this tail is left,
+        /// unless those pieces did not all come through, then `samples` runs whole.
+        streamed: Option<Streamed>,
+    },
+    /// A piece of the recording of capture `session`, cut while it goes on (ROADMAP R7.3): decode
+    /// it now with the dictation's profile and keep the text for its job's `Transcribe`.
+    Piece {
+        session: u64,
+        samples: Vec<f32>,
+        profile: Box<Profile>,
+        /// Set by the coordinator once the recording was cancelled or joined to a continuation
+        /// (whose job runs whole): a piece still queued is skipped, one running is stopped.
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     /// Recognition test: run one set, answer `Push::TestResult`, write nothing to disk. A run
     /// that a dictation overtook in the queue answers `Busy` when its turn comes.
