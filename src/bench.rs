@@ -1695,7 +1695,9 @@ mod tests {
         let order: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(order, ["2026-11-13/b", "2026-11-13/a"]);
         fs::write(&ids, "2026-11-13/a\n2026-11-13/gone\n").unwrap();
-        let e = records_by_id(&dir.0, &ids).unwrap_err();
+        let Err(e) = records_by_id(&dir.0, &ids) else {
+            panic!("a missing wav must be an error");
+        };
         assert!(e.to_string().contains("gone.wav"), "{e}");
     }
 
