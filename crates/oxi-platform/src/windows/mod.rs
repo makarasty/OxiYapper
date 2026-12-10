@@ -57,7 +57,7 @@ pub fn trim_private_pages(keep_going: impl Fn() -> bool) {
     .into_iter()
     .map(|name| {
         let name = name.map(wide);
-        let name = name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+        let name = name.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
         // SAFETY: null (the exe) or a NUL-terminated name that lives across the call.
         unsafe { GetModuleHandleW(name) as usize }
     })

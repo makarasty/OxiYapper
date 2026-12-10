@@ -160,6 +160,7 @@ pub fn unpin(addr: usize, len: usize) {
 }
 
 /// Address of the calling thread's TEB.
+#[must_use]
 #[cfg(target_arch = "x86_64")]
 pub fn teb() -> usize {
     let teb: usize;
@@ -171,6 +172,7 @@ pub fn teb() -> usize {
 }
 
 /// Address of the calling thread's TEB.
+#[must_use]
 #[cfg(target_arch = "aarch64")]
 pub fn teb() -> usize {
     let teb: usize;
