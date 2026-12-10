@@ -738,6 +738,20 @@ fn load_request(
     }
 }
 
+/// The unasked reply that carries a budget wait's alarm.
+fn alarm_reply(alarm: &placing::Alarm) -> Reply {
+    match *alarm {
+        placing::Alarm::Low { budget, need } => Reply::MemoryLow {
+            budget_mib: mib(budget),
+            need_mib: mib(need),
+        },
+        placing::Alarm::Room { free, need } => Reply::MemoryRoom {
+            free_mib: mib(free),
+            need_mib: mib(need),
+        },
+    }
+}
+
 /// Whole MiB, saturating for the wire.
 fn mib(bytes: u64) -> u32 {
     u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
@@ -779,17 +793,7 @@ fn serve(
             Inbound::Request(request) => request,
             Inbound::Alarm(alarm) => {
                 // Between jobs only: a run in hand is answered first.
-                let reply = match alarm {
-                    placing::Alarm::Low { budget, need } => Reply::MemoryLow {
-                        budget_mib: mib(budget),
-                        need_mib: mib(need),
-                    },
-                    placing::Alarm::Room { free, need } => Reply::MemoryRoom {
-                        free_mib: mib(free),
-                        need_mib: mib(need),
-                    },
-                };
-                write_frame(&mut output, &reply.to_bytes())?;
+                write_frame(&mut output, &alarm_reply(&alarm).to_bytes())?;
                 continue;
             }
             Inbound::End => break,
