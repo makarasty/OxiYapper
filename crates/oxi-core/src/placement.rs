@@ -265,6 +265,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the tables are lists of the rule's Option input"
+    )]
     fn free(gib_tenths: u64) -> Option<VideoMemory> {
         Some(VideoMemory {
             budget: gib_tenths * GIB / 10,
