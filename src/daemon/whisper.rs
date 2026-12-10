@@ -21,20 +21,20 @@ use oxi_core::machine::{
     EngineWarning, Event, JobId, MachineConfig, ModelFailure, ModelIdentity, Phase, PhaseCell,
 };
 use oxi_core::models;
-use oxi_core::overlay::{learn, learn_first, transcribe_est};
+use oxi_core::overlay::{learn, learn_first, realtime_factor, transcribe_est};
 use oxi_core::paste::Profile;
 use oxi_core::paths::Layout;
 use oxi_core::strings;
 use oxi_core::text::{Outcome, TextOptions};
 use oxi_core::tuning::{self, SettingsSet};
 use oxi_core::types::Language;
-use oxi_whisper::worker::Client;
-use oxi_whisper::{Cancel, LoadInfo, Transcript};
+use oxi_whisper::worker::{Client, Memory, MemoryHook};
+use oxi_whisper::{Cancel, LoadInfo, Placing, Transcript};
 
 use super::cmd::{Inbox, Streamed, TestJob, WhisperCmd};
 use super::io;
 use super::ipc::{Origin, Pushes};
-use crate::pipeline::{self, TextAssets};
+use crate::pipeline::{self, ResolvedModel, TextAssets};
 
 mod child;
 
@@ -45,6 +45,22 @@ const SPARSE_CPS: u64 = 5;
 
 /// A learned speed's key: model file and the device name the engine runs on (`None` is CPU).
 type SpeedKey = (String, Option<String>);
+
+/// The registry id of the compact file a load took in place of `entry`'s model, when the child says
+/// it did; `None` for a custom model, which has no compact file.
+fn twin_loaded(twin: bool, entry: Option<&'static models::ModelEntry>) -> Option<&'static str> {
+    twin.then(|| entry.and_then(|e| models::compact_of(e.id)))
+        .flatten()
+        .map(|e| e.id)
+}
+
+/// Keeps the lowest scale (the fastest run) seen for `key`.
+fn keep_best(best: &mut Vec<(SpeedKey, f32)>, key: &SpeedKey, scale: f32) {
+    match best.iter_mut().find(|(k, _)| k == key) {
+        Some((_, kept)) => *kept = kept.min(scale),
+        None => best.push((key.clone(), scale)),
+    }
+}
 
 /// A finished dictation: the text, whisper's words, the parts held back.
 type Transcribed = (
@@ -185,12 +201,50 @@ pub fn spawn(
         .spawn(move || {
             // The model lives in a child process that ends with the `Client`: the daemon itself
             // never loads ggml or a GPU driver.
-            let load =
-                |path: &Path, choice: &DeviceChoice, adv: &Advanced| -> anyhow::Result<Client> {
-                    let child =
-                        child::start_worker().map_err(|e| oxi_whisper::worker::start_error(&e))?;
-                    Ok(Client::load(child, path, choice, adv)?)
-                };
+            let tell = inbox.clone();
+            let load = |path: &Path,
+                        choice: &DeviceChoice,
+                        adv: &Advanced,
+                        placing: Option<Placing>|
+             -> anyhow::Result<Client> {
+                let child =
+                    child::start_worker().map_err(|e| oxi_whisper::worker::start_error(&e))?;
+                // The child waits for the OS to change the graphics memory of an Auto-placed model
+                // (a budget cut while it sits on a card, room back while it runs off one); its
+                // word reaches the machine, which frees the model once idle (the child exits, and
+                // the next key-down places it again).
+                let on_low: MemoryHook = Box::new({
+                    let tell = tell.clone();
+                    move |told| {
+                        let event = match told {
+                            Memory::Low {
+                                budget_mib,
+                                need_mib,
+                            } => {
+                                tracing::warn!(
+                                    "graphics memory budget fell to {budget_mib} MiB, the model needs {need_mib} MiB: freeing it"
+                                );
+                                Event::GraphicsMemoryLow
+                            }
+                            Memory::Room { free_mib, need_mib } => {
+                                tracing::info!(
+                                    "graphics memory is free again ({free_mib} MiB, the full model needs {need_mib} MiB): placing the model again"
+                                );
+                                Event::GraphicsMemoryRoom
+                            }
+                        };
+                        let _ = tell.send(Inbox::Event(event));
+                    }
+                });
+                Ok(Client::load(
+                    child,
+                    path,
+                    choice,
+                    adv,
+                    placing,
+                    Some(on_low),
+                )?)
+            };
             let mut worker = Worker::new(load, inbox, layout, phase);
             while let Some(cmd) = worker.next_cmd(&rx) {
                 worker.handle(cmd);
@@ -233,6 +287,9 @@ struct Worker<R, L> {
     /// How much slower (or faster) than the first-guess fit each model ran on its device here,
     /// dictations and tests alike, for the estimate a test or History run starts its bar with.
     speeds: Vec<(SpeedKey, f32)>,
+    /// The lowest (fastest) scale of any run per model file and device this session, which is what
+    /// Auto is told ([`Worker::placing`]): a single slow run must not decide the placement.
+    best: Vec<(SpeedKey, f32)>,
     /// The run in hand is a word-times run ([`Worker::word_times`]); a dictation never is.
     want_times: bool,
     /// The model the next `Preload` loads (`UseModel`, from the app in front at key-down).
@@ -242,6 +299,9 @@ struct Worker<R, L> {
     /// App or language models that failed to load since the last `Config`: the main model
     /// stands in without trying them again at every dictation (d04-fix 1).
     failed: Vec<String>,
+    /// Registry id of the compact file `loaded` was made from when Auto took it in place of the
+    /// configured model; its speeds are the compact file's own.
+    twin: Option<&'static str>,
     /// The pieces of the recording being spoken, until its job (ROADMAP R7.3).
     stream: Option<Stream>,
     /// Text put after the dictionary in the prompt of the next run: the pieces before it.
@@ -302,7 +362,11 @@ impl Uses {
     };
 }
 
-impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<R>> Worker<R, L> {
+impl<R, L> Worker<R, L>
+where
+    R: Recognizer,
+    L: FnMut(&Path, &DeviceChoice, &Advanced, Option<Placing>) -> anyhow::Result<R>,
+{
     fn new(load: L, inbox: Sender<Inbox>, layout: Layout, phase: PhaseCell) -> Self {
         let assets = TextAssets::load(&layout);
         Self {
@@ -321,10 +385,12 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             reported: None,
             tap: Tap::None,
             speeds: Vec::new(),
+            best: Vec::new(),
             want_times: false,
             next_model: None,
             uses: Uses::ALL,
             failed: Vec::new(),
+            twin: None,
             stream: None,
             carry: String::new(),
         }
@@ -615,6 +681,11 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         if self.loaded_for.as_ref().is_some_and(|i| i.file == id) {
             self.unload();
+        } else if self.loaded.is_some() && self.twin == Some(id) {
+            // The compact file Auto loaded in place of the configured model is the one in use: it
+            // cannot be deleted under the child, and the machine still counts a model loaded.
+            self.unload();
+            let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
         }
         // A deleted file is not a failed one: the next download starts clean.
         self.failed.retain(|f| f != id);
@@ -890,18 +961,23 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         let model = pipeline::resolve_model(&self.cfg.model, &models_dir)?;
         pipeline::verify_stamped(&model, &models_dir)?;
         let mut reason = gpu_failed.or_else(|| self.cpu_reason.clone());
+        // A pinned CPU after a failure and a named device are never second-guessed: only Auto is
+        // placed, by the child, which alone reads the graphics memory (its DLLs go with it).
+        let placing = (reason.is_none() && self.cfg.model.gpu == DeviceChoice::Auto)
+            .then(|| self.placing(&model, &models_dir));
+        let placed = placing.is_some();
         let choice = if reason.is_some() {
             DeviceChoice::Cpu
         } else {
             self.cfg.model.gpu.clone()
         };
         let adv = self.cfg.model.advanced.clone();
-        let engine = match (self.load)(&model.path, &choice, &adv) {
+        let engine = match (self.load)(&model.path, &choice, &adv, placing) {
             Ok(engine) => engine,
             Err(e) if choice != DeviceChoice::Cpu && !start_failed(&e) => {
                 tracing::warn!("model load on the GPU failed ({e:#}), retrying on CPU");
                 reason = Some(e.to_string());
-                (self.load)(&model.path, &DeviceChoice::Cpu, &adv).map_err(|e| {
+                (self.load)(&model.path, &DeviceChoice::Cpu, &adv, None).map_err(|e| {
                     tracing::warn!("model load on CPU failed: {e:#}");
                     load_failure(&e)
                 })?
@@ -920,6 +996,9 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         {
             reason = Some(why.clone());
         }
+        // `AutoPlaced` comes from the child when Auto took the processor or the compact file for
+        // lack of graphics memory: not a failure, so it pins nothing and the next load decides
+        // again.
         let warning = match &reason {
             Some(why) => Some(EngineWarning::CpuFallback {
                 reason: why.clone(),
@@ -933,10 +1012,37 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         if matches!(warning, Some(EngineWarning::GpuNotFound { .. })) {
             child::forget_devices();
         }
-        self.cpu_reason = reason;
+        self.twin = twin_loaded(info.twin, model.entry);
+        // A failure of a placed load is no verdict on the card: the memory moves (a game
+        // allocated between the read and the upload), and SPEC says the next load decides again.
+        // A card that failed mid-job (`gpu_failed`) and a pinned choice stay pinned.
+        self.cpu_reason = if placed { None } else { reason };
         self.loaded = Some(engine);
         self.loaded_for = Some(self.identity());
         Ok(warning)
+    }
+
+    /// What the child needs to place an Auto load that only this side knows: the compact file when
+    /// it is on disk with a trusted stamp (never hashed here: a gigabyte for a file that may not be
+    /// used), and the speeds learned this session for the configured model on each device. Kept in
+    /// memory only: a speed is the machine's state of the day (a game, a thermal limit), and no
+    /// file of the app holds such data.
+    fn placing(&self, model: &ResolvedModel, models_dir: &Path) -> Placing {
+        let twin = model
+            .entry
+            .and_then(|e| models::compact_of(e.id))
+            .filter(|e| matches!(models::status(e, models_dir), models::ModelStatus::Ready))
+            .map(|e| models_dir.join(e.file_name));
+        let file = self.identity().file;
+        // The best run of the session, not the last: a run while a game held the card at 100 %
+        // must not keep Auto on the processor for good, with the card never timed again.
+        let speeds = self
+            .best
+            .iter()
+            .filter(|((f, _), _)| *f == file)
+            .map(|((_, device), scale)| (device.clone(), realtime_factor(*scale)))
+            .collect();
+        Placing { twin, speeds }
     }
 
     fn send_backend(&self, device: String) {
@@ -1239,7 +1345,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// The speed is kept per model file and the device that RUNS it (the engine's, not the
     /// configured one): after a GPU failure the CPU timings are CPU's.
     fn speed_key(&self) -> Option<SpeedKey> {
-        let file = self.loaded_for.as_ref()?.file.clone();
+        let configured = &self.loaded_for.as_ref()?.file;
+        let file = self.twin.map_or_else(|| configured.clone(), str::to_owned);
         Some((file, self.loaded.as_ref()?.info().device.clone()))
     }
 
@@ -1321,6 +1428,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             && let Some(key) = key
         {
             let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            keep_best(&mut self.best, &key, learn_first(audio_ms, took));
             match self.speeds.iter_mut().find(|(m, _)| *m == key) {
                 Some((_, s)) => *s = learn(*s, audio_ms, took),
                 None => self.speeds.push((key, learn_first(audio_ms, took))),

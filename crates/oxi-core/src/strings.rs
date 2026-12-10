@@ -60,6 +60,7 @@ pub fn engine_warning(warning: &EngineWarning) -> String {
     match warning {
         EngineWarning::CpuFallback { reason } => format!("{CPU_FALLBACK_PREFIX}{reason}"),
         EngineWarning::GpuNotFound { name } => format!("GPU {name:?} not found, using auto"),
+        EngineWarning::AutoPlaced { reason } => format!("Auto: {reason}"),
     }
 }
 
@@ -420,6 +421,12 @@ mod tests {
         assert!(is_out_of_memory("Vulkan: Out of Memory"));
         let gpu = engine_warning(&EngineWarning::GpuNotFound { name: "x".into() });
         assert_eq!(cpu_fallback_reason(&gpu), None);
+        // Auto putting the model on the processor is a note, not a failure: no fallback chip.
+        let auto = engine_warning(&EngineWarning::AutoPlaced {
+            reason: "graphics memory is short".into(),
+        });
+        assert_eq!(auto, "Auto: graphics memory is short");
+        assert_eq!(cpu_fallback_reason(&auto), None);
     }
 
     #[test]

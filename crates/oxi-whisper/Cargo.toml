@@ -18,13 +18,12 @@ oxi-core.workspace = true
 whisper-rs = { workspace = true, features = ["raw-api"] } # raw-api re-exports whisper-rs-sys: ggml device list
 thiserror.workspace = true
 serde_json.workspace = true # Load and SetAdvanced of the worker child (src/worker.rs)
+serde.workspace = true # Placing, the part of Load that only the daemon knows (src/placing.rs)
+oxi-platform.workspace = true # the child reads the graphics memory budget and waits for its drop (src/placing.rs)
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
 features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading"] # EmptyWorkingSet of the worker child, CancelSynchronousIo of a blocked frame write (src/worker.rs)
-
-[dev-dependencies]
-oxi-platform.workspace = true # WAV reader for the jfk.wav test
 
 [lints]
 workspace = true

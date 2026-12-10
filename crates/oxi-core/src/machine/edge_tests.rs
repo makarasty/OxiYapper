@@ -487,6 +487,74 @@ fn sleep_mid_recording_keeps_speech_and_resume_reinstalls_the_hook() {
 }
 
 #[test]
+fn a_graphics_memory_drop_frees_an_idle_model_and_waits_for_a_recording() {
+    // Idle with the model loaded: freed at once.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, false)));
+    s.at(0, Event::ModelLoaded);
+    assert_eq!(s.core(10, Event::GraphicsMemoryLow), [Effect::Unload]);
+    // Nothing loaded: the late event frees nothing and leaves nothing pending.
+    assert_eq!(s.core(20, Event::GraphicsMemoryLow), []);
+    s.at(30, Event::ModelLoaded);
+    assert_eq!(
+        s.core(40, Event::Tick),
+        [],
+        "the stale event must not free the next model"
+    );
+
+    // A job in hand: the model stays until the paste is done, then it goes.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, false)));
+    pasting(&mut s);
+    assert_eq!(s.core(650, Event::GraphicsMemoryLow), []);
+    let fx = s.core(
+        900,
+        Event::PasteDone {
+            job: J0,
+            outcome: PasteOutcome::Pasted,
+        },
+    );
+    assert!(fx.contains(&Effect::Unload), "{fx:?}");
+}
+
+#[test]
+fn the_oss_word_on_graphics_memory_outlives_a_new_recording_and_a_load() {
+    // During a paste, then a new recording starts (it clears what sleep asked for): the model
+    // still goes once that job is done.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, false)));
+    pasting(&mut s);
+    assert_eq!(s.core(650, Event::GraphicsMemoryLow), []);
+    s.at(700, Event::ChordDown);
+    assert_eq!(s.phase(), Phase::Recording);
+    s.at(
+        900,
+        Event::PasteDone {
+            job: J0,
+            outcome: PasteOutcome::Pasted,
+        },
+    );
+    let mut fx = s.release(1000);
+    s.at(1050, Event::JobAudioReady(JobId(1)));
+    fx.extend(s.core(
+        1100,
+        Event::TranscriptionDone {
+            job: JobId(1),
+            empty: true,
+        },
+    ));
+    fx.extend(s.until(5000));
+    assert!(fx.contains(&Effect::Unload), "{fx:?}");
+
+    // The same word that arrives while the model loads is kept for it (its alarm can pass the
+    // answer to the load on the way to the machine): freed once loaded and idle.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, true)));
+    s.at(0, Event::ChordDown);
+    assert_eq!(s.core(10, Event::GraphicsMemoryRoom), []);
+    s.at(20, Event::ModelLoaded);
+    let mut fx = s.core(30, Event::Esc);
+    fx.extend(s.until(5000));
+    assert!(fx.contains(&Effect::Unload), "{fx:?}");
+}
+
+#[test]
 fn a_kept_cancel_shows_no_text_over_a_newer_recording() {
     let mut s = Sim::recording(cfg(Mode::Push, OtherKey::Always, false));
     s.at(100, Event::SpeechHeard);

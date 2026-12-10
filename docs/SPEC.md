@@ -137,6 +137,7 @@ Owner goal, in the owner's words: the app sits in autostart and is not felt («�
 
 - Idle target: the daemon's "Memory" in Task Manager (private working set) as close to 1 MB as Windows allows, with no slower start of a recording. Measured by a script anyone can rerun.
 - Where the model runs is decided per load from the graphics memory budget the OS reports and the measured speed of each device on this machine; the person still can pin a device.
+  Built (R7.2): Auto needs the model file size times 6/5 plus a 512 MiB margin of the budget; with no room it takes the compact file on the card when that is on disk, else the processor, and says why in the log and on the Model page; the next load decides again. While an Auto-placed model sits on a card and the OS cuts the budget below its need, the model is freed once the app is idle.
 - Libraries are kept current; held-back majors are upgraded or carry a dated reason (owner: «уйти от legacy... не против отрефакторить все»).
 - Every speed, memory or quality claim in the README is reproducible by a documented command and is the base for the next optimisation.
 

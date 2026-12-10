@@ -28,7 +28,14 @@ fn start(list: bool) -> Child {
 }
 
 fn load(path: &Path) -> Result<Client, Error> {
-    Client::load(start(false), path, &DeviceChoice::Cpu, &Advanced::default())
+    Client::load(
+        start(false),
+        path,
+        &DeviceChoice::Cpu,
+        &Advanced::default(),
+        None,
+        None,
+    )
 }
 
 fn tiny() -> Option<PathBuf> {

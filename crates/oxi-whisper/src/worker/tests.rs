@@ -14,10 +14,46 @@ fn reply(r: &Reply) -> Reply {
 }
 
 #[test]
+fn a_memory_low_reaches_the_hook_and_no_request_sees_it() {
+    let mut wire = Vec::new();
+    let low = Reply::MemoryLow {
+        budget_mib: 900,
+        need_mib: 2371,
+    };
+    let room = Reply::MemoryRoom {
+        free_mib: 6000,
+        need_mib: 2371,
+    };
+    write_frame(&mut wire, &low.to_bytes()).unwrap();
+    write_frame(&mut wire, &Reply::Progress(5).to_bytes()).unwrap();
+    write_frame(&mut wire, &room.to_bytes()).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let hook: MemoryHook = Box::new(move |told| sink.lock().unwrap().push(told));
+    let rx = read_replies(Cursor::new(wire), Some(hook)).unwrap();
+    assert_eq!(rx.recv().unwrap().unwrap(), Reply::Progress(5));
+    assert!(rx.recv().unwrap().is_err(), "then the pipe ends");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            Memory::Low {
+                budget_mib: 900,
+                need_mib: 2371
+            },
+            Memory::Room {
+                free_mib: 6000,
+                need_mib: 2371
+            }
+        ]
+    );
+}
+
+#[test]
 fn a_cpu_child_waits_for_its_cancel_and_a_gpu_child_has_a_limit() {
     let on = |device: Option<&str>| LoadInfo {
         device: device.map(Into::into),
         warning: None,
+        twin: false,
     };
     assert_eq!(
         cancel_wait(None, &on(None)),
@@ -42,11 +78,22 @@ fn every_request_round_trips() {
             path: PathBuf::from("models").join("ggml-tiny.bin"),
             choice: DeviceChoice::Named("Vulkan1".into()),
             adv: adv.clone(),
+            placing: None,
         },
         Request::Load {
             path: PathBuf::from("m.bin"),
             choice: DeviceChoice::Cpu,
             adv: Advanced::default(),
+            placing: None,
+        },
+        Request::Load {
+            path: PathBuf::from("m.bin"),
+            choice: DeviceChoice::Auto,
+            adv: Advanced::default(),
+            placing: Some(Placing {
+                twin: Some(PathBuf::from("m-q5.bin")),
+                speeds: vec![(Some("Vulkan0".into()), 12.5), (None, 3.0)],
+            }),
         },
         Request::SetAdvanced(adv),
         Request::SetTokenTimes(true),
@@ -81,17 +128,35 @@ fn every_reply_round_trips() {
         Reply::Loaded(LoadInfo {
             device: None,
             warning: None,
+            twin: false,
         }),
         Reply::Loaded(LoadInfo {
             device: Some("Vulkan0".into()),
             warning: Some(EngineWarning::GpuNotFound { name: "X".into() }),
+            twin: false,
         }),
         Reply::Loaded(LoadInfo {
             device: None,
             warning: Some(EngineWarning::CpuFallback {
                 reason: "out of memory".into(),
             }),
+            twin: false,
         }),
+        Reply::Loaded(LoadInfo {
+            device: Some("Vulkan0".into()),
+            warning: Some(EngineWarning::AutoPlaced {
+                reason: "graphics memory is short".into(),
+            }),
+            twin: true,
+        }),
+        Reply::MemoryLow {
+            budget_mib: 1024,
+            need_mib: 2371,
+        },
+        Reply::MemoryRoom {
+            free_mib: 6000,
+            need_mib: 2371,
+        },
         Reply::Progress(100),
         Reply::Transcript(Transcript::default()),
         Reply::Transcript(Transcript {
@@ -420,6 +485,7 @@ mod hung {
             Path::new("m.bin"),
             &DeviceChoice::Cpu,
             &Advanced::default(),
+            (None, None),
             SECS,
             Some(SECS),
         );
@@ -434,6 +500,7 @@ mod hung {
             &Reply::Loaded(LoadInfo {
                 device: None,
                 warning: None,
+                twin: false,
             })
             .to_bytes(),
         ));
@@ -443,6 +510,7 @@ mod hung {
             Path::new("m.bin"),
             &DeviceChoice::Cpu,
             &Advanced::default(),
+            (None, None),
             Duration::from_secs(60),
             Some(SECS),
         )
@@ -502,6 +570,7 @@ mod hung {
             &Reply::Loaded(LoadInfo {
                 device: None,
                 warning: None,
+                twin: false,
             })
             .to_bytes(),
         )
@@ -513,6 +582,7 @@ mod hung {
             Path::new("m.bin"),
             &DeviceChoice::Cpu,
             &Advanced::default(),
+            (None, None),
             Duration::from_secs(60),
             Some(SECS),
         )
@@ -594,6 +664,7 @@ fn only_a_gpu_model_is_trimmed() {
     let on = |device: Option<&str>| LoadInfo {
         device: device.map(str::to_owned),
         warning: None,
+        twin: false,
     };
     assert!(runs_on_gpu(Some(&on(Some("Vulkan0")))));
     assert!(!runs_on_gpu(Some(&on(None))), "CPU");
