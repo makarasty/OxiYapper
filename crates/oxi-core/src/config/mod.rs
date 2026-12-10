@@ -15,7 +15,7 @@ pub use extra::{
 pub use memory::MemoryMode;
 pub use schema::{
     AppLanguage, Audio, Config, Debug, History, Hotkey, Model, OtherKey, Overlay, OverlayPosition,
-    Paste, PasteMode, PasteRule, Sounds, System, Theme, Ui,
+    Paste, PasteMode, PasteRule, Sounds, System, TRANSCRIBE_WHILE_SPEAKING, Theme, Ui,
 };
 
 use crate::paths::CONFIG_FILE;

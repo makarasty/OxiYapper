@@ -1,9 +1,13 @@
 use super::denoise::Denoiser;
 use super::levels::{Biquad, LevelStats, Levels, RUMBLE_HZ};
+use super::pieces::Splitter;
 use super::resample::StreamResampler;
 use super::speech::SpeechDetector;
-use super::trim::{Gate, SPEECH_FRAMES, to_samples};
-use super::{AudioError, DENOISE_RATE, Level, SAMPLE_RATE, db_to_linear, level, normalise};
+use super::trim::{Gate, SPEECH_FRAMES, VAD_FRAME, to_samples};
+use super::{
+    AudioError, DENOISE_RATE, Level, SAMPLE_RATE, TRIM_PADDING, db_to_linear, level, normalise,
+    samples_for,
+};
 use crate::config::{Audio, Noise};
 use crate::types::Millis;
 use std::collections::VecDeque;
@@ -43,6 +47,21 @@ pub struct Finished {
     pub samples: Vec<f32>,
     pub trim: Trim,
     pub stats: EdgeStats,
+    /// Pieces [`Pipeline::take_piece`] handed out while recording.
+    pub pieces: usize,
+    /// With pieces handed out: the rest of the clip after the last one (normalised on its own,
+    /// as each piece was), empty when the voice ended before that cut. `samples` stays the whole
+    /// clip, for a whisper that has to start over.
+    pub tail: Option<Vec<f32>>,
+}
+
+/// The piece cutting of a [`Pipeline`] (ROADMAP R7.3).
+struct Pieces {
+    splitter: Splitter,
+    /// Pieces handed out.
+    taken: usize,
+    /// Where the next piece starts in the 16 kHz output; set at the first piece.
+    from: Option<usize>,
 }
 
 /// What has told a [`Pipeline`] the user speaks so far; a later, stronger sign replaces a weaker.
@@ -87,10 +106,11 @@ pub struct Pipeline {
     level: SpeechDetector,
     speech: Heard,
     out: Vec<f32>,
+    pieces: Option<Pieces>,
 }
 
 impl Pipeline {
-    /// Uses `gain_db`, `denoise`, `trim` and `normalize` of `opts`.
+    /// Uses `gain_db`, `denoise`, `trim`, `normalize` and `pieces` of `opts`.
     ///
     /// # Errors
     /// [`AudioError::Resample`] for a rate of zero.
@@ -136,7 +156,33 @@ impl Pipeline {
             level: SpeechDetector::new(),
             speech: Heard::Nothing,
             out: Vec::new(),
+            // The cut reads the speech gate: with `trim` off nothing is ever cut.
+            pieces: opts.pieces.filter(|_| opts.trim).map(|rule| Pieces {
+                splitter: Splitter::new(rule),
+                taken: 0,
+                from: None,
+            }),
         })
+    }
+
+    /// The next finished piece, normalised on its own like the whole clip would be; ask after each
+    /// [`Pipeline::push`]. The first starts where the trim will start the clip, so the pieces and
+    /// [`Finished::tail`] are the trimmed clip cut in order.
+    pub fn take_piece(&mut self) -> Option<Vec<f32>> {
+        let (gate, pieces) = (self.gate.as_ref()?, self.pieces.as_mut()?);
+        let (first, runs, pending, scored) = gate.state();
+        let cut = pieces.splitter.poll(first, runs, pending, scored)? * VAD_FRAME;
+        let pad = samples_for(TRIM_PADDING, SAMPLE_RATE);
+        let from = pieces
+            .from
+            .unwrap_or_else(|| first.map_or(0, |f| (f * VAD_FRAME).saturating_sub(pad)));
+        pieces.from = Some(cut);
+        pieces.taken += 1;
+        let mut piece = self.out[from..cut].to_vec();
+        if self.normalize {
+            normalise(&mut piece);
+        }
+        Some(piece)
     }
 
     /// Add mono samples; returns their level after gain, for the meter. Push in windows of
@@ -237,6 +283,20 @@ impl Pipeline {
             gain_db: Some(self.gain_db),
             ..self.stats.levels()
         };
+        let (pieces, tail) = match &self.pieces {
+            Some(Pieces {
+                taken,
+                from: Some(from),
+                ..
+            }) if *taken > 0 => {
+                let mut tail = self.out[*from..keep.end.max(*from)].to_vec();
+                if self.normalize {
+                    normalise(&mut tail);
+                }
+                (*taken, Some(tail))
+            }
+            _ => (0, None),
+        };
         let mut clip = self.out;
         clip.truncate(keep.end);
         clip.drain(..keep.start);
@@ -247,6 +307,8 @@ impl Pipeline {
             samples: clip,
             trim,
             stats,
+            pieces,
+            tail,
         })
     }
 
@@ -501,15 +563,14 @@ mod tests {
     }
 }
 
-/// Synthetic signals at 16 kHz (ARCHITECTURE section 4.4 of the run plan): 300 Hz tones, which
-/// earshot scores as voice, white noise, silence.
+/// Synthetic signals at 16 kHz (ARCHITECTURE section 4.4 of the run plan): a synthetic voice,
+/// which earshot scores as voice, white noise, silence.
 #[cfg(test)]
 mod signals {
     use super::*;
     use crate::audio::speech::{DETECTOR_LATENCY, GATE_REPORT_MAX, REPORT_OVERHEAD};
     use crate::audio::{CHUNK_SAMPLES, voiced_runs};
     use crate::config::VadSensitivity;
-    use std::f32::consts::TAU;
 
     const MS: usize = SAMPLE_RATE as usize / 1000;
 
@@ -520,16 +581,9 @@ mod signals {
         }
     }
 
-    /// Peak of a sine with an RMS of `dbfs`.
-    fn sine_amp(dbfs: f32) -> f32 {
-        db_to_linear(dbfs) * 2.0_f32.sqrt()
-    }
-
-    fn tone(ms: usize, dbfs: f32) -> Vec<f32> {
-        let amp = sine_amp(dbfs);
-        (0..ms * MS)
-            .map(|i| amp * (TAU * 300.0 * i as f32 / SAMPLE_RATE as f32).sin())
-            .collect()
+    /// `ms` of the made-up voice at an RMS of `dbfs`.
+    fn voice(ms: usize, dbfs: f32) -> Vec<f32> {
+        crate::audio::synthetic_voice(ms * MS, db_to_linear(dbfs))
     }
 
     /// Deterministic uniform white noise with an RMS of `dbfs`.
@@ -565,8 +619,8 @@ mod signals {
 
     #[test]
     fn audio_quiet_short_phrase_is_heard_and_kept() {
-        // 300 ms at -45 dBFS: under the level detector, the gate alone hears it.
-        let (p, heard_at) = record(&[silence(1000), tone(300, -45.0), silence(1000)], &opts());
+        // 400 ms at -45 dBFS: under the level detector, the gate alone hears it.
+        let (p, heard_at) = record(&[silence(1000), voice(400, -45.0), silence(1000)], &opts());
         let at = heard_at.expect("speech heard");
         let after = at - 1000;
         assert!(
@@ -577,18 +631,18 @@ mod signals {
         assert!(after as u64 + REPORT_OVERHEAD.0 <= DETECTOR_LATENCY.0);
         let f = p.finish_with_stats().unwrap();
         assert_eq!(f.trim, Trim::Cut);
-        assert!(f.samples.len() >= 300 * MS, "{}", f.samples.len());
+        assert!(f.samples.len() >= 400 * MS, "{}", f.samples.len());
     }
 
     #[test]
     fn audio_quiet_short_word_the_machine_heard_is_kept_whole() {
         // 200 ms at -45 dBFS: the gate reports speech (SpeechHeard is sent) but its voiced
         // total is under the 250 ms minimum. A recording announced as speech is never dropped.
-        let (p, heard_at) = record(&[silence(1000), tone(200, -45.0), silence(1000)], &opts());
+        let (p, heard_at) = record(&[silence(1000), voice(100, -45.0), silence(1000)], &opts());
         assert!(heard_at.is_some(), "the gate hears it");
         let f = p.finish_with_stats().unwrap();
         assert_eq!(f.trim, Trim::Skipped);
-        assert!(f.samples.len().abs_diff(2200 * MS) <= CHUNK_SAMPLES);
+        assert!(f.samples.len().abs_diff(2100 * MS) <= CHUNK_SAMPLES);
     }
 
     #[test]
@@ -614,15 +668,15 @@ mod signals {
             p.finish_with_stats(),
             Err(AudioError::NothingHeard)
         ));
-        // Borderline: 30 ms of quiet tone, short of a 5-frame run, does not count but scored voice.
-        let p = hint(&[silence(500), tone(30, -45.0), silence(500)]);
+        // Borderline: 16 ms of quiet voice, short of a 5-frame run, does not count but scored voice.
+        let p = hint(&[silence(500), voice(16, -45.0), silence(500)]);
         assert!(p.voice_seen());
         assert!(matches!(
             p.finish_with_stats(),
             Err(AudioError::NothingHeard)
         ));
         // The quiet one-word case: heard, so kept whole.
-        let p = hint(&[silence(1000), tone(200, -45.0), silence(1000)]);
+        let p = hint(&[silence(1000), voice(100, -45.0), silence(1000)]);
         assert!(p.voice_seen());
         assert!(p.finish_with_stats().is_ok());
     }
@@ -641,9 +695,9 @@ mod signals {
     fn audio_long_pause_keeps_one_span() {
         let parts = [
             silence(500),
-            tone(400, -20.0),
+            voice(400, -20.0),
             silence(3000),
-            tone(400, -20.0),
+            voice(400, -20.0),
             silence(500),
         ];
         let (p, _) = record(&parts, &opts());
@@ -654,20 +708,22 @@ mod signals {
             "pause cut: {}",
             f.samples.len()
         );
-        assert!(f.stats.voiced_ms.abs_diff(800) <= 150, "{:?}", f.stats);
+        // The synthetic voice fades out, and earshot 2 holds such a fade 100-290 ms longer than
+        // it holds the end of real speech (2026-12-10): only bounds, not the exact 800 ms.
+        assert!((650..=1250).contains(&f.stats.voiced_ms), "{:?}", f.stats);
         assert!(f.stats.audio_ms.abs_diff(4800) <= 20, "{:?}", f.stats);
 
         let runs = voiced_runs(&parts.concat(), VadSensitivity::Normal);
         assert_eq!(runs.len(), 2, "{runs:?}");
         for r in &runs {
-            assert!((r.len() / MS).abs_diff(400) <= 100, "{runs:?}");
+            assert!((350..=650).contains(&(r.len() / MS)), "{runs:?}");
         }
         assert_eq!(voiced_runs(&silence(2000), VadSensitivity::Normal), []);
     }
 
     #[test]
     fn audio_phrase_ending_at_release_keeps_its_end() {
-        let (p, _) = record(&[silence(500), tone(600, -20.0)], &opts());
+        let (p, _) = record(&[silence(500), voice(600, -20.0)], &opts());
         let f = p.finish_with_stats().unwrap();
         assert_eq!(f.trim, Trim::Cut);
         let to_end = f.stats.last_voiced_to_end_ms.unwrap();
@@ -685,7 +741,7 @@ mod signals {
     fn audio_level_does_not_change_a_cut() {
         // A loud phrase the gate accepts: the windows (level fires) and one push (it cannot)
         // give the same clip, so the level path only adds `Skipped`.
-        let parts = [silence(700), tone(800, -15.0), silence(700)];
+        let parts = [silence(700), voice(800, -15.0), silence(700)];
         let (p, heard_at) = record(&parts, &opts());
         assert!(heard_at.is_some());
         let windows = p.finish_with_stats().unwrap();
@@ -694,6 +750,57 @@ mod signals {
             windows.samples,
             process(&parts.concat(), SAMPLE_RATE, &opts()).unwrap()
         );
+    }
+
+    #[test]
+    fn audio_pieces_and_tail_are_the_trimmed_clip_cut_in_order() {
+        let parts = [
+            silence(600),
+            voice(2000, -20.0),
+            silence(900),
+            voice(2000, -20.0),
+            silence(900),
+            voice(1000, -20.0),
+            silence(400),
+        ];
+        let rule = crate::audio::PieceRule {
+            pause: Millis(500),
+            min_piece: Millis(1500),
+        };
+        let o = Audio {
+            normalize: false,
+            pieces: Some(rule),
+            ..opts()
+        };
+        let s = parts.concat();
+        let mut p = Pipeline::new(SAMPLE_RATE, &o).unwrap();
+        let mut pieces = Vec::new();
+        for window in s.chunks(CHUNK_SAMPLES) {
+            p.push(window).unwrap();
+            pieces.extend(std::iter::from_fn(|| p.take_piece()));
+        }
+        let f = p.finish_with_stats().unwrap();
+        assert_eq!((pieces.len(), f.pieces), (2, 2));
+        let mut joined = pieces.concat();
+        joined.extend(f.tail.unwrap());
+        assert_eq!(joined, f.samples);
+        // Each cut sits in a pause, the first piece holds the first phrase whole.
+        assert!(
+            (2000 * MS..3300 * MS).contains(&pieces[0].len()),
+            "{}",
+            pieces[0].len()
+        );
+        // Without the rule nothing is cut and the clip is the same.
+        let (q, _) = record(
+            &parts,
+            &Audio {
+                normalize: false,
+                ..opts()
+            },
+        );
+        let whole = q.finish_with_stats().unwrap();
+        assert_eq!((whole.pieces, whole.tail.is_none()), (0, true));
+        assert_eq!(whole.samples, f.samples);
     }
 
     #[test]

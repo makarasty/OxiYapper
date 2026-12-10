@@ -5,15 +5,19 @@
 mod denoise;
 mod device;
 mod levels;
+mod pieces;
 mod pipeline;
 mod resample;
 mod speech;
+mod synth;
 mod trim;
 
 pub use device::{EndpointNote, InputDevice, InputPick, endpoint_lost, pick_input};
 pub use levels::{Biquad, LevelStats, Levels, RUMBLE_HZ};
+pub use pieces::{PieceRule, Splitter};
 pub use pipeline::{EdgeStats, Finished, Pipeline, Trim, process};
 pub use speech::{DETECTOR_LATENCY, SpeechDetector};
+pub use synth::synthetic_voice;
 pub use trim::voiced_runs;
 
 use crate::types::Millis;

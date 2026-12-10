@@ -121,6 +121,35 @@ fn count_in(vocab: &Vocab, text: &str) -> usize {
     count
 }
 
+/// The prompt of a later piece of a dictation cut while it is spoken (ROADMAP R7.3): `prompt` (the
+/// dictionary or the typed prompt) first, then as many of the last words of `before` (the pieces
+/// so far) as fit [`BUDGET`] with it. whisper.cpp drops an overlong prompt from the front, which
+/// would take the dictionary first; this drops the oldest words of the text instead.
+#[must_use]
+pub fn piece_prompt(prompt: &str, before: &str) -> String {
+    let words: Vec<&str> = before.split_whitespace().collect();
+    let vocab = Vocab::parse();
+    let with = |n: usize| {
+        let tail = words[words.len() - n..].join(" ");
+        match (prompt.trim(), tail.as_str()) {
+            (p, "") => p.to_owned(),
+            ("", t) => t.to_owned(),
+            (p, t) => format!("{p} {t}"),
+        }
+    };
+    // Tokens grow with every word kept: the most words that fit, by halving.
+    let (mut lo, mut hi) = (0, words.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if count_in(&vocab, &with(mid)) <= BUDGET {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    with(lo)
+}
+
 /// The dictionary lines that go into the whisper prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -162,4 +191,23 @@ pub fn build_prompt<'a>(lines: impl IntoIterator<Item = &'a str>) -> Prompt {
         prompt.dropped.push(i);
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_prompt_keeps_the_dictionary_and_the_newest_words() {
+        assert_eq!(piece_prompt("Rust, Slint", ""), "Rust, Slint");
+        assert_eq!(piece_prompt("", " one two "), "one two");
+        assert_eq!(piece_prompt("Rust", "one two"), "Rust one two");
+        // Far over the budget: the dictionary stays whole, the oldest words go first.
+        let before: Vec<String> = (0..400).map(|i| format!("w{i}")).collect();
+        let p = piece_prompt("Rust, Slint", &before.join(" "));
+        assert!(p.starts_with("Rust, Slint w"), "{p}");
+        assert!(p.ends_with(" w399"), "{p}");
+        assert!(token_count(&p) <= BUDGET);
+        assert!(token_count(&format!("{p} w0")) > BUDGET - 3);
+    }
 }

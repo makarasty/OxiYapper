@@ -3665,21 +3665,16 @@ enabled = false
         assert!(!s.get_timing() && sent_now(&sent).is_empty());
     }
 
-    /// A 16 kHz record of a tone, 2 s of silence, and the tone again.
+    /// A 16 kHz record of speech, 2 s of silence, and speech again.
     fn with_a_pause(name: &str) -> (AppWindow, Ipc, Receiver<Cmd>, Ctx) {
         let (window, ipc, sent, ctx) = recorded(name, four(true));
         let folder = history::folder(
             &ctx.config.borrow().config.history,
             &ctx.layout.history_dir(),
         );
-        // 300 Hz at about -20 dBFS: what the voice gate's own tests count as voice.
-        let tone = |n: u16| {
-            (0..n).map(|i| (std::f32::consts::TAU * 300.0 * f32::from(i) / 16_000.0).sin() * 0.14)
-        };
-        let samples: Vec<f32> = tone(8_000)
-            .chain(std::iter::repeat_n(0.0, 32_000))
-            .chain(tone(8_000))
-            .collect();
+        // The made-up voice at -20 dBFS, which the voice gate's own tests count as voice.
+        let voice = oxi_core::audio::synthetic_voice(8_000, 0.1);
+        let samples: Vec<f32> = [&voice[..], &[0.0; 32_000], &voice[..]].concat();
         oxi_platform::wav::write_wav(&wav_path(&folder, ID), &samples).unwrap();
         // Picked again, so the new audio is read.
         let s = window.global::<HistoryState>();
