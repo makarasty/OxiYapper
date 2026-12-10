@@ -1629,6 +1629,10 @@ impl Drop for Wait {
     }
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is the worker's `watch` pointer"
+)]
 fn start_wait(_: &str, need: u64, _: Sender<Inbox>) -> Option<Box<dyn Any>> {
     WATCHES.with_borrow_mut(|w| w.push(need));
     Some(Box::new(Wait))
@@ -1701,7 +1705,7 @@ fn a_pinned_device_never_asks_the_hardware() {
     ));
     w.handle(WhisperCmd::Preload);
     assert_eq!(s.calls(), [DeviceChoice::Named("Vulkan0".into())]);
-    assert!(WATCHES.with_borrow(Clone::clone).is_empty());
+    assert_eq!(WATCHES.with_borrow(Vec::len), 0);
 }
 
 #[test]

@@ -78,6 +78,9 @@ fn watch_hardware(description: &str, need: u64, inbox: Sender<Inbox>) -> Option<
     Some(Box::new(watch))
 }
 
+/// Starts a budget wait for a card description and a need; see [`watch_hardware`].
+type WatchFn = fn(&str, u64, Sender<Inbox>) -> Option<Box<dyn Any>>;
+
 /// What a test worker senses: nothing, so a request for Auto reaches the load as it is.
 fn sense_nothing() -> Sense {
     Sense {
@@ -300,7 +303,7 @@ struct Worker<R, L> {
     /// Reads the cards and their memory for Auto; the daemon's is [`sense_hardware`].
     sense: fn() -> Sense,
     /// Starts the budget wait; the daemon's is [`watch_hardware`].
-    watch: fn(&str, u64, Sender<Inbox>) -> Option<Box<dyn Any>>,
+    watch: WatchFn,
     /// The wait for a budget drop while an Auto-placed model sits on a card; it ends with the
     /// model (`handle`), so with none loaded there is no thread.
     budget_watch: Option<Box<dyn Any>>,
