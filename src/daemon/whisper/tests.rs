@@ -85,6 +85,8 @@ struct Script {
     hang_on_cancel: bool,
     /// How many runs (across engines, in order) end with the engine process dead: the pipe breaks.
     deaths: Rc<Cell<u32>>,
+    /// How many runs end with the child killed for taking no byte of the frame (`Error::Stalled`).
+    stalls: Rc<Cell<u32>>,
     /// The samples every fake engine was handed, in order.
     heard: Rc<RefCell<Vec<Vec<f32>>>>,
     /// A dictation starts (this phase leaves Idle) in the middle of every run.
@@ -112,6 +114,7 @@ struct Fake {
     run_too_long: bool,
     hang_on_cancel: bool,
     deaths: Rc<Cell<u32>>,
+    stalls: Rc<Cell<u32>>,
     /// Killed for not answering a cancel, or its process died.
     dead: bool,
 }
@@ -144,6 +147,11 @@ impl Recognizer for Fake {
         }
         if self.run_too_long {
             return Err(oxi_whisper::Error::TooLong.into());
+        }
+        if self.stalls.get() > 0 {
+            self.stalls.set(self.stalls.get() - 1);
+            self.dead = true;
+            return Err(oxi_whisper::Error::Stalled.into());
         }
         if self.deaths.get() > 0 {
             self.deaths.set(self.deaths.get() - 1);
@@ -187,6 +195,7 @@ impl Script {
             run_too_long: false,
             hang_on_cancel: false,
             deaths: Rc::default(),
+            stalls: Rc::default(),
             heard: Rc::default(),
             overtake: Rc::default(),
             said: "hello",
@@ -220,6 +229,7 @@ impl Script {
                 run_too_long: s.run_too_long,
                 hang_on_cancel: s.hang_on_cancel,
                 deaths: s.deaths.clone(),
+                stalls: s.stalls.clone(),
                 dead: false,
                 info: LoadInfo {
                     device: (!cpu).then(|| "Vulkan0".into()),
@@ -651,6 +661,7 @@ fn delete_model_unloads_what_is_loaded_and_removes_its_files() {
         run_too_long: false,
         hang_on_cancel: false,
         deaths: Rc::default(),
+        stalls: Rc::default(),
         dead: false,
     });
     w.loaded_for = Some(w.identity());
@@ -1628,6 +1639,8 @@ fn tiny_model_transcribes_jfk_through_the_worker() {
     w.handle(WhisperCmd::Config(cfg));
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
+    // Idle means every job was cancelled: the worker stops a run that starts in that phase.
+    w.phase.store(Phase::Transcribing);
     w.handle(WhisperCmd::Transcribe {
         job: JobId(7),
         samples,
@@ -1919,6 +1932,41 @@ fn a_gpu_engine_that_dies_twice_runs_the_job_on_cpu_and_pins_it() {
     assert_eq!(w.cpu_reason.as_deref(), Some(GPU_DIED_TWICE));
     job(&mut w);
     assert_eq!(s.calls().len(), 3, "CPU stays loaded");
+}
+
+/// A child killed for taking no byte of the frame (a suspended process) says nothing about the GPU:
+/// the job fails, the next one gets a fresh child on the same device, and two stalls in a row pin
+/// nothing.
+#[test]
+fn a_stalled_gpu_engine_fails_the_job_and_two_stalls_do_not_pin_the_cpu() {
+    let (r, s) = (rig("stalled"), Script::new());
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    let texts = |rx: &Receiver<Inbox>| -> Vec<Option<String>> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                Inbox::Transcribed { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    for _ in 0..2 {
+        s.stalls.set(1);
+        job(&mut w);
+        assert_eq!(texts(&rx), [None]);
+        assert!(w.loaded.is_none(), "the killed child is dropped");
+        assert!(w.cpu_reason.is_none(), "no CPU pin");
+    }
+    job(&mut w);
+    assert_eq!(texts(&rx), [Some("hello ".to_owned())]);
+    assert!(
+        s.calls().iter().all(|c| *c == DeviceChoice::Auto),
+        "{:?}",
+        s.calls()
+    );
+    assert!(w.loaded.as_ref().is_some_and(|e| e.info().device.is_some()));
 }
 
 /// The CPU engine of the retry dies too: the job fails, and the machine is told nothing is loaded.
