@@ -4,7 +4,10 @@
 //! One [`Engine`] is one loaded model. Dropping it is the unload.
 
 mod device;
+mod placing;
 pub mod worker;
+
+pub use placing::Placing;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Write;
@@ -122,6 +125,8 @@ pub struct LoadInfo {
     pub device: Option<String>,
     /// The named GPU was gone, or GPU init failed and CPU runs instead.
     pub warning: Option<EngineWarning>,
+    /// Auto loaded the compact file of the configured model in its place ([`Placing`]).
+    pub twin: bool,
 }
 
 /// The named GPU was not in the list and `pick` chose automatically.
@@ -338,6 +343,7 @@ impl Engine {
                 let info = LoadInfo {
                     device: None,
                     warning,
+                    twin: false,
                 };
                 return Ok(Self::new(ctx, state, info, adv));
             }
@@ -349,6 +355,7 @@ impl Engine {
                     let info = LoadInfo {
                         device: Some(devices[i].name.clone()),
                         warning,
+                        twin: false,
                     };
                     return Ok(Self::new(ctx, state, info, adv));
                 }
@@ -362,6 +369,7 @@ impl Engine {
         let info = LoadInfo {
             device: None,
             warning: Some(EngineWarning::CpuFallback { reason: gpu_err }),
+            twin: false,
         };
         Ok(Self::new(ctx, state, info, adv))
     }
@@ -395,6 +403,7 @@ impl Engine {
         let info = LoadInfo {
             device,
             warning: None,
+            twin: false,
         };
         let mut engine = Self::new(ctx, state, info, &Advanced::default());
         engine.timing = Some(timing);
@@ -433,6 +442,10 @@ impl Engine {
         if !matches!(self.timing, Some(Timing::Dtw(_))) {
             self.timing = on.then_some(Timing::Tokens);
         }
+    }
+
+    pub(crate) fn info_mut(&mut self) -> &mut LoadInfo {
+        &mut self.info
     }
 
     pub fn info(&self) -> &LoadInfo {

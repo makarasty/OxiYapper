@@ -91,9 +91,22 @@ struct Script {
     overtake: Rc<RefCell<Option<PhaseCell>>>,
     /// What every fake engine hears.
     said: &'static str,
+    /// Where the fake child puts an Auto load that came with a `Placing`; `None` is the card.
+    auto: Option<Auto>,
+    /// The `Placing` of every load, in order.
+    placings: Rc<RefCell<Vec<Option<Placing>>>>,
 }
 
-type Loader = Box<dyn FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<Fake>>;
+/// What the child's placing did: the processor or the compact file, with its note.
+#[derive(Clone, Copy)]
+struct Auto {
+    on_cpu: bool,
+    twin: bool,
+    note: &'static str,
+}
+
+type Loader =
+    Box<dyn FnMut(&Path, &DeviceChoice, &Advanced, Option<Placing>) -> anyhow::Result<Fake>>;
 type TestWorker = Worker<Fake, Loader>;
 
 #[allow(
@@ -190,17 +203,22 @@ impl Script {
             heard: Rc::default(),
             overtake: Rc::default(),
             said: "hello",
+            auto: None,
+            placings: Rc::default(),
         }
     }
 
     fn loader(&self) -> Loader {
         let s = self.clone();
-        Box::new(move |path, choice, _| {
+        Box::new(move |path, choice, _, placing| {
             s.calls.borrow_mut().push(choice.clone());
+            s.placings.borrow_mut().push(placing.clone());
             if s.start_fails {
                 return Err(oxi_whisper::Error::Start("access denied".into()).into());
             }
-            let asked_gpu = *choice != DeviceChoice::Cpu;
+            // The child's placing: it puts an Auto load with `placing` where the script says.
+            let placed = placing.is_some().then_some(s.auto).flatten();
+            let asked_gpu = *choice != DeviceChoice::Cpu && !placed.is_some_and(|a| a.on_cpu);
             let cpu = !asked_gpu || s.silent_cpu || s.no_gpu;
             if cpu && s.cpu_oom {
                 return Err(oxi_whisper::Error::OutOfMemory.into());
@@ -225,9 +243,14 @@ impl Script {
                     device: (!cpu).then(|| "Vulkan0".into()),
                     warning: if asked_gpu && s.silent_cpu {
                         Some(oom())
+                    } else if let Some(a) = placed {
+                        Some(EngineWarning::AutoPlaced {
+                            reason: a.note.into(),
+                        })
                     } else {
                         s.load_warning.clone().filter(|_| !cpu)
                     },
+                    twin: placed.is_some_and(|a| a.twin),
                 },
             })
         })
@@ -642,6 +665,7 @@ fn delete_model_unloads_what_is_loaded_and_removes_its_files() {
         info: LoadInfo {
             device: None,
             warning: None,
+            twin: false,
         },
         fail_run: false,
         heard: Rc::default(),
@@ -1600,125 +1624,79 @@ fn a_test_only_model_goes_after_the_idle_limit() {
     assert!(w.loaded.is_some());
 }
 
-thread_local! {
-    /// What the fake hardware offers on its one card: the budget in bytes.
-    static BUDGET: Cell<u64> = const { Cell::new(0) };
-    /// Budget waits started (the need they watch) and ended.
-    static WATCHES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    static WATCHES_ENDED: Cell<u32> = const { Cell::new(0) };
-}
-
-fn one_card() -> Sense {
-    Sense {
-        gpus: vec![Device {
-            name: "Vulkan0".into(),
-            description: "Test GPU".into(),
-            uma: false,
-        }],
-        memory: vec![Some(VideoMemory {
-            budget: BUDGET.get(),
-            used: 0,
-            adapter_free: None,
-        })],
-    }
-}
-
-struct Wait;
-impl Drop for Wait {
-    fn drop(&mut self) {
-        WATCHES_ENDED.set(WATCHES_ENDED.get() + 1);
-    }
-}
-
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "the signature is the worker's `watch` pointer"
-)]
-fn start_wait(_: &str, need: u64, _: Sender<Inbox>) -> Option<Box<dyn Any>> {
-    WATCHES.with_borrow_mut(|w| w.push(need));
-    Some(Box::new(Wait))
-}
-
-fn auto_worker(name: &str, budget: u64) -> (Rig, Script, TestWorker, Receiver<Inbox>) {
-    BUDGET.set(budget);
-    WATCHES.with_borrow_mut(Vec::clear);
-    WATCHES_ENDED.set(0);
-    let (r, s) = (rig(name), Script::new());
-    let (mut w, inbox) = worker(&s, &r);
-    w.sense = one_card;
-    w.watch = start_wait;
-    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
-    (r, s, w, inbox)
-}
-
 #[test]
-fn auto_takes_the_card_with_room_and_the_processor_without_pinning_it() {
-    let (_r, s, mut w, inbox) = auto_worker("autoroom", 8 << 30);
+fn only_auto_is_placed_by_the_child_and_a_note_pins_nothing() {
+    let (r, mut s) = (rig("autoplaced"), Script::new());
+    s.auto = Some(Auto {
+        on_cpu: true,
+        twin: false,
+        note: "graphics memory is short (2048 MiB free, the model needs 2371 MiB): running on the processor",
+    });
+    let (mut w, inbox) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
     w.handle(WhisperCmd::Preload);
-    assert_eq!(s.calls(), [DeviceChoice::Named("Vulkan0".into())]);
-    assert_eq!(
-        status_messages(&inbox).1,
-        Vec::<Option<EngineWarning>>::new()
-    );
-    assert_eq!(
-        WATCHES.with_borrow(Clone::clone).len(),
-        1,
-        "a model on the card is watched"
-    );
-
-    // A game took the memory: the machine frees the model, the next load puts it on the processor
-    // and says why.
-    BUDGET.set(100 << 20);
-    w.handle(WhisperCmd::Unload);
-    assert_eq!(WATCHES_ENDED.get(), 1, "no model, no wait");
-    w.handle(WhisperCmd::Preload);
-    assert_eq!(s.calls()[1], DeviceChoice::Cpu);
+    // Auto goes to the child as Auto, with the daemon's part of the rule's input.
+    assert_eq!(s.calls(), [DeviceChoice::Auto]);
+    assert!(s.placings.borrow()[0].is_some());
     let (backends, warnings) = status_messages(&inbox);
     assert_eq!(backends.last().map(String::as_str), Some("cpu"));
     let Some(Some(EngineWarning::AutoPlaced { reason })) = warnings.last() else {
         panic!("{warnings:?}");
     };
     assert!(reason.contains("graphics memory is short"), "{reason}");
-    assert_eq!(w.cpu_reason, None, "Auto on the processor pins nothing");
-    assert_eq!(
-        WATCHES.with_borrow(Clone::clone).len(),
-        1,
-        "no wait on the processor"
-    );
+    assert_eq!(w.cpu_reason, None, "a note pins nothing");
 
-    // The game closed: the next load is back on the card.
-    BUDGET.set(8 << 30);
+    // The next load is placed again, from scratch.
     w.handle(WhisperCmd::Unload);
     w.handle(WhisperCmd::Preload);
-    assert_eq!(s.calls()[2], DeviceChoice::Named("Vulkan0".into()));
+    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Auto]);
+
+    // A named card and the processor are never placed.
+    for pinned in [DeviceChoice::Named("Vulkan0".into()), DeviceChoice::Cpu] {
+        let (r, s) = (rig("autopinned"), Script::new());
+        let (mut w, _inbox) = worker(&s, &r);
+        w.handle(WhisperCmd::Config(r.cfg(pinned.clone())));
+        w.handle(WhisperCmd::Preload);
+        assert_eq!(s.calls(), [pinned]);
+        assert!(s.placings.borrow()[0].is_none());
+    }
+}
+
+#[test]
+fn a_failed_card_load_is_retried_on_the_processor_unplaced_and_pins_it() {
+    let (r, mut s) = (rig("autofail"), Script::new());
+    s.gpu_load_fails = true;
+    let (mut w, _inbox) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Cpu]);
+    assert!(s.placings.borrow()[0].is_some() && s.placings.borrow()[1].is_none());
+    assert!(w.cpu_reason.is_some());
+}
+
+#[test]
+fn the_compact_file_the_child_loaded_is_what_the_speeds_are_kept_under() {
+    let (r, mut s) = (rig("autotwin"), Script::new());
+    s.auto = Some(Auto {
+        on_cpu: false,
+        twin: true,
+        note: "compact file",
+    });
+    let (mut w, _inbox) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    // A custom model has no compact twin in the registry: nothing to record.
+    assert_eq!(w.twin, None);
+    let configured = w.loaded_for.as_ref().unwrap().file.clone();
     assert_eq!(
-        status_messages(&inbox).1.last(),
-        Some(&None),
-        "the note goes with the model it was about"
+        w.speed_key(),
+        Some((configured, Some("Vulkan0".to_owned())))
     );
-}
-
-#[test]
-fn a_pinned_device_never_asks_the_hardware() {
-    let (r, s, mut w, _inbox) = auto_worker("autopin", 100 << 20);
-    w.handle(WhisperCmd::Config(
-        r.cfg(DeviceChoice::Named("Vulkan0".into())),
-    ));
-    w.handle(WhisperCmd::Preload);
-    assert_eq!(s.calls(), [DeviceChoice::Named("Vulkan0".into())]);
-    assert_eq!(WATCHES.with_borrow(Vec::len), 0);
-}
-
-#[test]
-fn a_model_that_died_ends_its_budget_wait() {
-    let (_r, _s, mut w, _inbox) = auto_worker("autodied", 8 << 30);
-    w.handle(WhisperCmd::Preload);
-    assert_eq!(WATCHES_ENDED.get(), 0);
-    // Whatever emptied the place (a dead engine, a test of another model), the next command ends
-    // the wait.
-    w.loaded = None;
-    w.handle(WhisperCmd::TestDone);
-    assert_eq!(WATCHES_ENDED.get(), 1);
+    w.twin = Some("turbo-compact");
+    assert_eq!(
+        w.speed_key(),
+        Some(("turbo-compact".to_owned(), Some("Vulkan0".to_owned())))
+    );
 }
 
 /// Real tiny model on CPU through the whole worker; skips loudly without the env vars.
@@ -1739,9 +1717,10 @@ fn tiny_model_transcribes_jfk_through_the_worker() {
     assert_eq!(rate, audio::SAMPLE_RATE);
     let r = rig("real");
     let (tx, rx) = channel();
-    let load = |p: &Path, c: &DeviceChoice, a: &Advanced| -> anyhow::Result<Engine> {
-        Ok(Engine::load_with(p, c, a)?)
-    };
+    let load =
+        |p: &Path, c: &DeviceChoice, a: &Advanced, _: Option<Placing>| -> anyhow::Result<Engine> {
+            Ok(Engine::load_with(p, c, a)?)
+        };
     let mut w = Worker::new(load, tx, r.layout(), PhaseCell::default());
     let mut cfg = r.cfg(DeviceChoice::Cpu);
     cfg.model.custom_path = model.to_str().unwrap().into();

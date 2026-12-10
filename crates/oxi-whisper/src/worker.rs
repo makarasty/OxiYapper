@@ -36,7 +36,9 @@ use oxi_core::device::{Device, DeviceChoice};
 use oxi_core::machine::EngineWarning;
 use oxi_core::types::{Language, Millis};
 
-use crate::{Cancel, Engine, Error, LoadInfo, Segment, Transcript, Word, list_devices};
+use crate::{
+    Cancel, Engine, Error, LoadInfo, Placing, Segment, Transcript, Word, list_devices, placing,
+};
 
 /// The hidden first argument that makes the exe a whisper child.
 pub const CHILD_ARG: &str = "--whisper-child";
@@ -222,6 +224,8 @@ pub enum Request<'a> {
         path: PathBuf,
         choice: DeviceChoice,
         adv: Advanced,
+        /// Present for "Auto": the child places the model itself ([`crate::Placing`]).
+        placing: Option<Placing>,
     },
     SetAdvanced(Advanced),
     SetTokenTimes(bool),
@@ -281,11 +285,16 @@ impl Request<'_> {
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            Self::Load { path, choice, adv } => {
+            Self::Load {
+                path,
+                choice,
+                adv,
+                placing,
+            } => {
                 out.push(LOAD);
                 // Fails only for a path that is not UTF-8: the child then reads nothing it can
                 // use, ends, and the load answers `Error::Worker`.
-                out.extend(serde_json::to_vec(&(path, choice, adv)).unwrap_or_default());
+                out.extend(serde_json::to_vec(&(path, choice, adv, placing)).unwrap_or_default());
             }
             Self::SetAdvanced(adv) => {
                 out.push(SET_ADVANCED);
@@ -374,8 +383,13 @@ fn decode_request(input: &mut impl Read, len: usize) -> io::Result<Request<'stat
     let bad_json = |_| invalid("bad json");
     Ok(match tag {
         LOAD => {
-            let (path, choice, adv) = serde_json::from_slice(c.0).map_err(bad_json)?;
-            Request::Load { path, choice, adv }
+            let (path, choice, adv, placing) = serde_json::from_slice(c.0).map_err(bad_json)?;
+            Request::Load {
+                path,
+                choice,
+                adv,
+                placing,
+            }
         }
         SET_ADVANCED => Request::SetAdvanced(serde_json::from_slice(c.0).map_err(bad_json)?),
         SET_TOKEN_TIMES => Request::SetTokenTimes(c.u8()? != 0),
@@ -426,6 +440,12 @@ pub enum Reply {
         message: String,
     },
     Devices(Vec<Device>),
+    /// Unasked, while a model sits on a card: the OS cut the graphics memory budget below what the
+    /// model needs (both in MiB). The client's reader thread takes it; no request waits for it.
+    MemoryLow {
+        budget_mib: u32,
+        need_mib: u32,
+    },
 }
 
 const LOADED: u8 = 1;
@@ -433,6 +453,7 @@ const PROGRESS: u8 = 2;
 const TRANSCRIPT: u8 = 3;
 const FAILED: u8 = 4;
 const DEVICES: u8 = 5;
+const MEMORY_LOW: u8 = 6;
 
 impl Reply {
     fn failed(e: &Error) -> Self {
@@ -463,6 +484,15 @@ impl Reply {
                         put_str(&mut out, reason);
                     }
                 }
+                out.push(u8::from(info.twin));
+            }
+            Self::MemoryLow {
+                budget_mib,
+                need_mib,
+            } => {
+                out.push(MEMORY_LOW);
+                out.extend_from_slice(&budget_mib.to_le_bytes());
+                out.extend_from_slice(&need_mib.to_le_bytes());
             }
             Self::Progress(percent) => out.extend([PROGRESS, *percent]),
             Self::Transcript(t) => {
@@ -511,8 +541,16 @@ impl Reply {
                     3 => Some(EngineWarning::AutoPlaced { reason: c.str()? }),
                     _ => return Err(invalid("unknown warning")),
                 };
-                Self::Loaded(LoadInfo { device, warning })
+                Self::Loaded(LoadInfo {
+                    device,
+                    warning,
+                    twin: c.u8()? != 0,
+                })
             }
+            MEMORY_LOW => Self::MemoryLow {
+                budget_mib: c.u32()?,
+                need_mib: c.u32()?,
+            },
             PROGRESS => Self::Progress(c.u8()?),
             TRANSCRIPT => {
                 let mut segments = Vec::new();
@@ -582,6 +620,19 @@ pub fn child_main(list: bool) -> i32 {
     i32::from(ended.is_err())
 }
 
+/// What the child's main loop is told: a request of the daemon, the budget wait's alarm, or the end
+/// of the daemon's input.
+enum Inbound {
+    Request(Request<'static>),
+    MemoryLow { budget: u64, need: u64 },
+    End,
+}
+
+/// Whole MiB, saturating for the wire.
+fn mib(bytes: u64) -> u32 {
+    u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
+}
+
 /// Answers the requests of `input` on `output` until `input` ends; the model is freed on return.
 /// `after_reply` runs once each reply is written and flushed, told whether the model is on a GPU.
 fn serve(
@@ -592,6 +643,7 @@ fn serve(
     let cancelled = Arc::new(AtomicU32::new(0));
     let (tx, requests) = mpsc::channel();
     let flag = Arc::clone(&cancelled);
+    let wait_tx = tx.clone();
     thread::Builder::new()
         .name("whisper-requests".into())
         .spawn(move || {
@@ -600,23 +652,61 @@ fn serve(
                 match request {
                     Request::Cancel(id) => flag.store(id, Ordering::Release),
                     request => {
-                        if tx.send(request).is_err() {
+                        if tx.send(Inbound::Request(request)).is_err() {
                             break;
                         }
                     }
                 }
             }
+            // The budget wait holds a sender too, so the channel would not close by itself.
+            let _ = tx.send(Inbound::End);
         })?;
     let mut engine: Option<Engine> = None;
-    for request in requests {
+    // Alive while the model sits on a card the OS reported a budget for; ends with it.
+    let mut budget_wait: Option<oxi_platform::video_memory::BudgetWatch> = None;
+    for inbound in requests {
+        let request = match inbound {
+            Inbound::Request(request) => request,
+            Inbound::MemoryLow { budget, need } => {
+                // Between jobs only: a run in hand is answered first.
+                let (budget_mib, need_mib) = (mib(budget), mib(need));
+                write_frame(
+                    &mut output,
+                    &Reply::MemoryLow {
+                        budget_mib,
+                        need_mib,
+                    }
+                    .to_bytes(),
+                )?;
+                continue;
+            }
+            Inbound::End => break,
+        };
         let reply = match request {
-            Request::Load { path, choice, adv } => {
+            Request::Load {
+                path,
+                choice,
+                adv,
+                placing,
+            } => {
                 // The old model goes first: two would not fit the memory one needs.
                 engine = None;
-                match Engine::load_with(&path, &choice, &adv) {
-                    Ok(loaded) => {
-                        let info = loaded.info().clone();
-                        engine = Some(loaded);
+                drop(budget_wait.take());
+                match placing::load(&path, &choice, &adv, placing.as_ref()) {
+                    Ok(placed) => {
+                        let info = placed.engine.info().clone();
+                        engine = Some(placed.engine);
+                        budget_wait = placed.watch.and_then(|(adapter, need)| {
+                            let tx = wait_tx.clone();
+                            oxi_platform::video_memory::watch(&adapter, move |now| {
+                                if oxi_core::placement::budget_too_low(need, now.budget) {
+                                    let _ = tx.send(Inbound::MemoryLow {
+                                        budget: now.budget,
+                                        need,
+                                    });
+                                }
+                            })
+                        });
                         Reply::Loaded(info)
                     }
                     Err(e) => Reply::failed(&e),
@@ -699,8 +789,17 @@ fn trim_memory(_on_gpu: bool) {}
 
 // ---- the daemon's side ----
 
-/// Reads replies of `out` on a thread of its own; the last item is the error that ended it.
-fn read_replies(out: impl Read + Send + 'static) -> Result<Receiver<io::Result<Reply>>, Error> {
+/// Called on the reader thread of a [`Client`] when the child says the OS cut the graphics memory
+/// budget below what its model needs: the budget and the need, in MiB. It must not block.
+pub type MemoryLowHook = Box<dyn Fn(u32, u32) + Send>;
+
+/// Reads replies of `out` on a thread of its own; the last item is the error that ended it. A
+/// `MemoryLow` goes to `on_low` and no further: no request waits for it, and the thread is the one
+/// that is blocked on the pipe while the model is idle.
+fn read_replies(
+    out: impl Read + Send + 'static,
+    on_low: Option<MemoryLowHook>,
+) -> Result<Receiver<io::Result<Reply>>, Error> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("whisper-replies".into())
@@ -712,6 +811,16 @@ fn read_replies(out: impl Read + Send + 'static) -> Result<Receiver<io::Result<R
                     Ok(None) => Err(ended()),
                     Err(e) => Err(e),
                 };
+                if let Ok(Reply::MemoryLow {
+                    budget_mib,
+                    need_mib,
+                }) = reply
+                {
+                    if let Some(hook) = &on_low {
+                        hook(budget_mib, need_mib);
+                    }
+                    continue;
+                }
                 let last = reply.is_err();
                 if tx.send(reply).is_err() || last {
                     break;
@@ -796,8 +905,11 @@ impl Client {
         path: &Path,
         choice: &DeviceChoice,
         adv: &Advanced,
+        placing: Option<Placing>,
+        on_low: Option<MemoryLowHook>,
     ) -> Result<Self, Error> {
-        Self::load_within(child, path, choice, adv, load_wait(path), None)
+        let wait = load_wait(path);
+        Self::load_within(child, path, choice, adv, (placing, on_low), wait, None)
     }
 
     /// [`Client::load`] with the waits spelled out: `load_wait` for the answer to the load, then
@@ -808,6 +920,7 @@ impl Client {
         path: &Path,
         choice: &DeviceChoice,
         adv: &Advanced,
+        (placing, on_low): (Option<Placing>, Option<MemoryLowHook>),
         load_wait: Duration,
         stop_wait: Option<Duration>,
     ) -> Result<Self, Error> {
@@ -815,7 +928,7 @@ impl Client {
             let _ = child.kill();
             return Err(Error::Worker("no pipes to the worker".into()));
         };
-        let replies = read_replies(out);
+        let replies = read_replies(out, on_low);
         // Built before the first send, so every way out below drops (and so ends) the child.
         let mut client = Self {
             child,
@@ -824,6 +937,7 @@ impl Client {
             info: LoadInfo {
                 device: None,
                 warning: None,
+                twin: false,
             },
             last_run: 0,
             dead: false,
@@ -833,6 +947,7 @@ impl Client {
             path: path.to_owned(),
             choice: choice.clone(),
             adv: adv.clone(),
+            placing,
         })?;
         match client.replies.recv_timeout(load_wait) {
             Ok(Ok(Reply::Loaded(info))) => {
@@ -990,7 +1105,7 @@ pub fn read_devices(mut child: Child, wait: Duration) -> Result<Vec<Device>, Err
         let _ = child.kill();
         return Err(Error::Worker("no pipe to the worker".into()));
     };
-    let reply = read_replies(out).and_then(|rx| match rx.recv_timeout(wait) {
+    let reply = read_replies(out, None).and_then(|rx| match rx.recv_timeout(wait) {
         Ok(Ok(Reply::Devices(list))) => Ok(list),
         Ok(Ok(_)) => Err(Error::Worker("unexpected reply to the device list".into())),
         Ok(Err(e)) => Err(worker_error(&e)),
