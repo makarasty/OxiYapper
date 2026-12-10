@@ -1628,6 +1628,8 @@ fn tiny_model_transcribes_jfk_through_the_worker() {
     w.handle(WhisperCmd::Config(cfg));
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
+    // Idle means every job was cancelled: the worker stops a run that starts in that phase.
+    w.phase.store(Phase::Transcribing);
     w.handle(WhisperCmd::Transcribe {
         job: JobId(7),
         samples,
