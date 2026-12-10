@@ -18,6 +18,13 @@
 //! Latin-word errors, times. `--bands 2-5:17,5-15:17` takes the newest records of each length band
 //! (seconds, upper end excluded). With `--no-text` only numbers are printed.
 //!
+//! Independent reference (R7.5): `--ids <file>` takes exactly the records named there (`day/start`,
+//! one per line) instead of `--bands`; `--engine-texts <dir>` adds every `<id with / as _>.<engine>.txt`
+//! engine found there (cloud or other local engines, no timings) to the alignment; `--ref a,b,c`
+//! names the engines whose consensus is the reference of every other engine (an engine in the list
+//! is scored against the rest of it); `--combos a+b,a+b+c` adds virtual engines, the ROVER of the
+//! named engines, scored like any other and never a voter of `--ref`.
+//!
 //! Word times: `--history --timings live|tokens|turbo|large-v3|tiny` scores the times of the records (whisper's token
 //! timestamps, or DTW with that preset) against the voice gate. Numbers only (arch-plan 8.2).
 //!
@@ -92,6 +99,14 @@ struct Args {
     /// `--bands 2-5:17,5-15:17`: seconds `min-max` (max excluded) and how many records of each, in
     /// place of `--min-s`/`--max-s`/`--limit`.
     bands: Vec<Band>,
+    /// `--ids`: a file of record ids that replaces the bands.
+    ids: Option<PathBuf>,
+    /// `--engine-texts`: a folder of `<id>.<engine>.txt` transcripts of other engines.
+    engine_texts: Option<PathBuf>,
+    /// `--ref`: names of the engines that are the reference; empty means all the others.
+    reference: Vec<String>,
+    /// `--combos`: groups of engine names, each becoming one virtual engine.
+    combos: Vec<Vec<String>>,
 }
 
 /// A length band of a `--bands` selection: seconds from, seconds to (excluded), records.
@@ -114,6 +129,7 @@ enum Ctx {
     Both,
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per command-line flag")]
 fn parse_args(args: &[String]) -> Result<Args> {
     let (mut dir, mut model, mut prompt_file) = (None, None, None);
     let (mut gpu, mut lang) = (DeviceChoice::Auto, Language::AUTO);
@@ -122,6 +138,8 @@ fn parse_args(args: &[String]) -> Result<Args> {
     let (mut ctx, mut min_s, mut max_s, mut limit) = (Ctx::Full, 0, u64::MAX, 20);
     let mut timings = None;
     let (mut models, mut consensus, mut bands) = (Vec::new(), false, Vec::new());
+    let (mut ids, mut engine_texts) = (None, None);
+    let (mut reference, mut combos): (Vec<String>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -133,7 +151,8 @@ fn parse_args(args: &[String]) -> Result<Args> {
             "--history" => history = true,
             "--consensus" => consensus = true,
             "--model" | "--prompt-file" | "--gpu" | "--lang" | "--cut-end-ms" | "--ctx"
-            | "--min-s" | "--max-s" | "--limit" | "--timings" | "--models" | "--bands" => {
+            | "--min-s" | "--max-s" | "--limit" | "--timings" | "--models" | "--bands"
+            | "--ids" | "--engine-texts" | "--ref" | "--combos" => {
                 let value = it
                     .next()
                     .with_context(|| format!("{arg} needs a value\n{USAGE}"))?;
@@ -148,6 +167,15 @@ fn parse_args(args: &[String]) -> Result<Args> {
                     "--timings" => timings = Some(parse_timing(value)?),
                     "--models" => models = value.split(',').map(PathBuf::from).collect(),
                     "--bands" => bands = parse_bands(value)?,
+                    "--ids" => ids = Some(PathBuf::from(value)),
+                    "--engine-texts" => engine_texts = Some(PathBuf::from(value)),
+                    "--ref" => reference = value.split(',').map(str::to_owned).collect(),
+                    "--combos" => {
+                        combos = value
+                            .split(',')
+                            .map(|c| c.split('+').map(str::to_owned).collect())
+                            .collect();
+                    }
                     "--ctx" => {
                         ctx = match value.as_str() {
                             "full" => Ctx::Full,
@@ -170,8 +198,28 @@ fn parse_args(args: &[String]) -> Result<Args> {
     if consensus && (!history || models.len() < 2) {
         bail!("--consensus needs --history and --models with at least two models\n{USAGE}");
     }
-    if !bands.is_empty() && !history {
-        bail!("--bands needs --history\n{USAGE}");
+    if (!bands.is_empty() || ids.is_some()) && !history {
+        bail!("--bands and --ids need --history\n{USAGE}");
+    }
+    if (ids.is_some() || engine_texts.is_some() || !reference.is_empty() || !combos.is_empty())
+        && !consensus
+    {
+        // Without it a `--ids` record has no stored text and every score would be against nothing.
+        bail!("--ids, --engine-texts, --ref and --combos need --consensus\n{USAGE}");
+    }
+    if !combos.is_empty() && reference.is_empty() {
+        bail!("--combos needs --ref, or the combinations would vote in the reference\n{USAGE}");
+    }
+    if combos.iter().any(|c| c.len() < 2) {
+        bail!("--combos is <engine>+<engine>[+...],...\n{USAGE}");
+    }
+    // Checked here, before a run of minutes, not when the table is made.
+    let distinct: std::collections::BTreeSet<&String> = reference.iter().collect();
+    if !reference.is_empty() && (reference.len() < 2 || distinct.len() != reference.len()) {
+        bail!("--ref needs at least two different engines, one vote is no consensus\n{USAGE}");
+    }
+    if let Some(n) = combos.iter().flatten().find(|n| distinct.contains(n)) {
+        bail!("--combos: {n:?} is a --ref voter, the combination would vote for itself\n{USAGE}");
     }
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
@@ -196,6 +244,10 @@ fn parse_args(args: &[String]) -> Result<Args> {
         models,
         consensus,
         bands,
+        ids,
+        engine_texts,
+        reference,
+        combos,
     })
 }
 
@@ -253,6 +305,8 @@ fn wav_files(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// A `--history` record: the stored wav (already processed when the app saved it) and its text.
 struct Record {
+    /// `day/start`, the id of HISTORY-FORMAT.md.
+    id: String,
     wav: PathBuf,
     reference: String,
 }
@@ -260,6 +314,9 @@ struct Record {
 /// The records a `--history` run takes: the `--bands`, else the newest `--limit` of
 /// `--min-s..=--max-s` seconds. Errors when nothing matches.
 fn select_records(args: &Args) -> Result<Vec<Record>> {
+    if let Some(ids) = &args.ids {
+        return records_by_id(&args.dir, ids);
+    }
     let mut out = Vec::new();
     if args.bands.is_empty() {
         let range = args.min_s.saturating_mul(1000)..=args.max_s.saturating_mul(1000);
@@ -274,6 +331,27 @@ fn select_records(args: &Args) -> Result<Vec<Record>> {
         bail!("no matching done records in {}", args.dir.display());
     }
     Ok(out)
+}
+
+/// The records named in `ids` (one id a line), in that order, so every later run takes the same
+/// set. Read only; a missing wav is an error, the set must not shrink unseen.
+fn records_by_id(dir: &Path, ids: &Path) -> Result<Vec<Record>> {
+    let text = fs::read_to_string(ids).with_context(|| format!("read {}", ids.display()))?;
+    text.lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            let wav = dir.join(format!("{id}.wav"));
+            if !wav.is_file() {
+                bail!("--ids: no {}", wav.display());
+            }
+            Ok(Record {
+                id: id.to_owned(),
+                wav,
+                reference: String::new(),
+            })
+        })
+        .collect()
 }
 
 /// Newest-first records of the History folder `dir` that finished (`done`), have text and last
@@ -315,7 +393,12 @@ fn history_records(dir: &Path, range: &RangeInclusive<u64>, limit: usize) -> Res
                 && !reference.trim().is_empty()
                 && wav.is_file()
             {
-                out.push(Record { wav, reference });
+                let id = format!(
+                    "{}/{}",
+                    day.file_name().unwrap_or_default().to_string_lossy(),
+                    json.file_stem().unwrap_or_default().to_string_lossy()
+                );
+                out.push(Record { id, wav, reference });
             }
         }
     }
@@ -500,7 +583,11 @@ fn run_history(args: &Args, engine: &mut Engine, assets: &TextAssets) -> Result<
 struct Runs {
     names: Vec<String>,
     words: Vec<Vec<Vec<Heard>>>,
+    /// Empty for an engine that was not run here (its texts were read, a virtual combination of
+    /// engines has the sums of its members').
     times: Vec<Vec<u128>>,
+    /// `--ref`: indices of the engines that make the reference; empty means all of them.
+    reference: Vec<usize>,
 }
 
 /// The words the text pipeline left of `transcript`, normalised, each with the lowest token
@@ -527,14 +614,18 @@ fn heard_words(transcript: &oxi_whisper::Transcript, assets: &TextAssets) -> Vec
         .collect()
 }
 
-/// The reference of record `rec` for model `m`: the consensus of the other models when at least
-/// [`MIN_OTHERS`] remain, else of all of them. The models join the alignment in the order of
-/// their names, not of `--models`, so the order on the command line changes no score.
+/// The reference of record `rec` for model `m`: the consensus of the `--ref` engines without `m`, or
+/// without `--ref` of the other models when at least [`MIN_OTHERS`] remain, else of all of them.
+/// The models join the alignment in the order of their names, not of `--models`, so the order on
+/// the command line changes no score.
 fn reference_for(runs: &Runs, m: usize, rec: usize) -> Vec<Agreed> {
-    let leave_out = runs.names.len() > MIN_OTHERS;
-    let mut order: Vec<usize> = (0..runs.names.len())
-        .filter(|&k| !leave_out || k != m)
-        .collect();
+    let leave_out = !runs.reference.is_empty() || runs.names.len() > MIN_OTHERS;
+    let mut order: Vec<usize> = if runs.reference.is_empty() {
+        (0..runs.names.len()).collect()
+    } else {
+        runs.reference.clone()
+    };
+    order.retain(|&k| !leave_out || k != m);
     order.sort_by(|&a, &b| runs.names[a].cmp(&runs.names[b]));
     let seqs: Vec<Vec<Heard>> = order.iter().map(|&k| runs.words[k][rec].clone()).collect();
     rover::consensus(&seqs)
@@ -548,7 +639,18 @@ const MIN_OTHERS: usize = 3;
 #[allow(clippy::cast_precision_loss, reason = "counts are tiny")]
 fn consensus_table(runs: &Runs) -> Vec<String> {
     let n = runs.names.len();
-    let mut out = vec![if n > MIN_OTHERS {
+    let mut out = vec![if !runs.reference.is_empty() {
+        let mut names: Vec<&str> = runs
+            .reference
+            .iter()
+            .map(|&k| runs.names[k].as_str())
+            .collect();
+        names.sort_unstable();
+        format!(
+            "reference of each engine: ROVER of {} (the scored one left out)",
+            names.join(", ")
+        )
+    } else if n > MIN_OTHERS {
         format!(
             "reference of each model: ROVER of the other {} models",
             n - 1
@@ -578,9 +680,17 @@ fn consensus_table(runs: &Runs) -> Vec<String> {
         }
         let mut times = runs.times[m].clone();
         times.sort_unstable();
+        let (p50, p95) = if times.is_empty() {
+            ("-".to_owned(), "-".to_owned())
+        } else {
+            (
+                percentile(&times, 50).to_string(),
+                percentile(&times, 95).to_string(),
+            )
+        };
         let all = total.main.words + total.unsure.words;
         out.push(format!(
-            "{name}\t{}\t{}\t{} ({:.1} %)\t{:.2}\t{}/{}/{}\t{}\t{}\t{}\t{}",
+            "{name}\t{}\t{}\t{} ({:.1} %)\t{:.2}\t{}/{}/{}\t{}\t{}\t{p50}\t{p95}",
             runs.words[m].len(),
             total.main.words,
             total.unsure.words,
@@ -591,11 +701,127 @@ fn consensus_table(runs: &Runs) -> Vec<String> {
             total.main.del,
             total.main.latin_errors,
             total.main.latin_words,
-            percentile(&times, 50),
-            percentile(&times, 95),
         ));
     }
     out
+}
+
+/// Every engine that has a `<id with / as _>.<engine>.txt` in `dir` for some of `ids`: its name and
+/// its normalised words per record. An engine with a text missing for any id is named and left
+/// out, so no engine is scored on a shorter set than the others.
+fn external_engines(dir: &Path, ids: &[String]) -> Result<Vec<(String, Vec<Vec<Heard>>)>> {
+    let stem = |id: &str| id.replace('/', "_");
+    let mut names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let file = entry?.file_name().to_string_lossy().into_owned();
+        names.extend(ids.iter().find_map(|id| {
+            let rest = file.strip_prefix(&format!("{}.", stem(id)))?;
+            rest.strip_suffix(".txt").map(str::to_owned)
+        }));
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let texts: Vec<Option<String>> = ids
+            .iter()
+            .map(|id| fs::read_to_string(dir.join(format!("{}.{name}.txt", stem(id)))).ok())
+            .collect();
+        let missing = texts.iter().filter(|t| t.is_none()).count();
+        if missing > 0 {
+            println!("{name}: {missing} of {} texts missing, left out", ids.len());
+            continue;
+        }
+        out.push((
+            name,
+            texts.iter().flatten().map(|t| rover::heard(t)).collect(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Adds the engines read from `--engine-texts` after the models; a name two engines share would
+/// give two rows with one name, so it is an error that names both sources.
+fn add_external(runs: &mut Runs, engines: Vec<(String, Vec<Vec<Heard>>)>) -> Result<()> {
+    for (name, words) in engines {
+        if runs.names.contains(&name) {
+            bail!("--engine-texts: engine {name:?} has the name of a model given in --models");
+        }
+        runs.names.push(name);
+        runs.words.push(words);
+        runs.times.push(Vec::new());
+    }
+    Ok(())
+}
+
+/// `--ref`: the engines of `names` become the reference voters.
+fn set_reference(runs: &mut Runs, names: &[String]) -> Result<()> {
+    runs.reference = names
+        .iter()
+        .map(|n| {
+            runs.names
+                .iter()
+                .position(|x| x == n)
+                .with_context(|| format!("--ref: no engine {n:?}"))
+        })
+        .collect::<Result<_>>()?;
+    Ok(())
+}
+
+/// The engine of each `combos` group: the ROVER of its members, named `a+b`, with the sum of the
+/// members' times per record (none when a member was not run here). A word with a confidence
+/// from every voter settles a tie, else the member that sorts first by name. A member that is a
+/// `--ref` voter is an error: the combination would be scored against a reference holding it.
+fn add_combos(runs: &mut Runs, combos: &[Vec<String>]) -> Result<()> {
+    for combo in combos {
+        let mut members = combo
+            .iter()
+            .map(|n| {
+                let at = runs
+                    .names
+                    .iter()
+                    .position(|x| x == n)
+                    .with_context(|| format!("--combos: no engine {n:?}"))?;
+                if runs.reference.contains(&at) {
+                    bail!(
+                        "--combos: {n:?} is a --ref voter, the combination would vote for itself"
+                    );
+                }
+                Ok(at)
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        members.sort_by(|&a, &b| runs.names[a].cmp(&runs.names[b]));
+        let records = runs.words[members[0]].len();
+        let words = (0..records)
+            .map(|rec| {
+                let seqs: Vec<Vec<Heard>> = members
+                    .iter()
+                    .map(|&k| runs.words[k][rec].clone())
+                    .collect();
+                rover::consensus(&seqs)
+                    .into_iter()
+                    .map(|a| Heard {
+                        word: a.word,
+                        p: None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let times = if members.iter().any(|&k| runs.times[k].is_empty()) {
+            Vec::new()
+        } else {
+            (0..records)
+                .map(|rec| members.iter().map(|&k| runs.times[k][rec]).sum())
+                .collect()
+        };
+        let name = members
+            .iter()
+            .map(|&k| runs.names[k].as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        runs.names.push(name);
+        runs.words.push(words);
+        runs.times.push(times);
+    }
+    Ok(())
 }
 
 /// `--models a,b,c --consensus`: every model, one after the other (loaded once, unloaded before
@@ -607,12 +833,12 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
     }
     let records = select_records(args)?;
     // Read once: a model run costs minutes, a wav read milliseconds, but memory is the same.
-    let clips: Vec<Vec<f32>> = records
+    let (ids, clips): (Vec<String>, Vec<Vec<f32>>) = records
         .iter()
-        .filter_map(|r| read_wav_mono_f32(&r.wav).ok())
-        .filter(|(_, rate)| *rate == audio::SAMPLE_RATE)
-        .map(|(mono, _)| mono)
-        .collect();
+        .filter_map(|r| Some((r.id.clone(), read_wav_mono_f32(&r.wav).ok()?)))
+        .filter(|(_, (_, rate))| *rate == audio::SAMPLE_RATE)
+        .map(|(id, (mono, _))| (id, mono))
+        .unzip();
     println!(
         "records {} selected, {} readable at {} Hz; audio {:.0} s",
         records.len(),
@@ -627,6 +853,7 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
         names: Vec::new(),
         words: Vec::new(),
         times: Vec::new(),
+        reference: Vec::new(),
     };
     for model in &args.models {
         pipeline::verify_hash(model)?;
@@ -657,6 +884,11 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
         runs.words.push(words);
         runs.times.push(times);
     }
+    if let Some(dir) = &args.engine_texts {
+        add_external(&mut runs, external_engines(dir, &ids)?)?;
+    }
+    set_reference(&mut runs, &args.reference)?;
+    add_combos(&mut runs, &args.combos)?;
     for line in consensus_table(&runs) {
         println!("{line}");
     }
@@ -1251,6 +1483,7 @@ mod tests {
                 })
                 .collect(),
             times: vec![vec![10, 20]; sets.len()],
+            reference: Vec::new(),
         }
     }
 
@@ -1322,6 +1555,150 @@ mod tests {
             "{}",
             row(&fwd, "c")
         );
+    }
+
+    #[test]
+    fn independent_reference_flags_parse_and_need_each_other() {
+        let base = ["d", "--history", "--consensus", "--models", "a,b"];
+        let with = |extra: &[&str]| parse_args(&strs(&[&base[..], extra].concat()));
+        let a = with(&[
+            "--ids",
+            "i.txt",
+            "--engine-texts",
+            "t",
+            "--ref",
+            "x,y,z",
+            "--combos",
+            "a+b,a+b+c",
+        ])
+        .unwrap();
+        assert_eq!(a.ids, Some(PathBuf::from("i.txt")));
+        assert_eq!(a.engine_texts, Some(PathBuf::from("t")));
+        assert_eq!(a.reference, ["x", "y", "z"]);
+        assert_eq!(a.combos, [["a", "b"].to_vec(), ["a", "b", "c"].to_vec()]);
+        // Combinations would vote in the reference without `--ref`; a single engine is no combination.
+        assert!(with(&["--combos", "a+b"]).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "a"]).is_err());
+        assert!(parse_args(&strs(&["d", "--model", "m", "--ref", "x,y"])).is_err());
+        // `--ids` alone would score every record against an empty reference.
+        assert!(parse_args(&strs(&["d", "--model", "m", "--history", "--ids", "i"])).is_err());
+        // One vote is no consensus, a name twice is one vote, a voter cannot be in a combination.
+        assert!(with(&["--ref", "x"]).is_err());
+        assert!(with(&["--ref", "x,x"]).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "x+b"]).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "a+b"]).is_ok());
+    }
+
+    #[test]
+    fn a_named_reference_leaves_out_the_scored_engine_and_never_the_combinations() {
+        let (one, two, odd): (&[&str], &[&str], &[&str]) = (
+            &["x", "docker", "run"],
+            &["x", "docker", "run"],
+            &["x", "podman", "run"],
+        );
+        let mut engines = runs_named(&[
+            ("a", one),
+            ("b", two),
+            ("c", odd),
+            ("loc", odd),
+            ("loc2", odd),
+        ]);
+        set_reference(&mut engines, &strs(&["a", "b", "c"])).unwrap();
+        // A voter in a combination would be scored against a reference that holds it.
+        let voter = add_combos(&mut engines, &[vec!["loc".to_owned(), "a".to_owned()]]);
+        assert!(voter.unwrap_err().to_string().contains("--ref voter"));
+        add_combos(&mut engines, &[vec!["loc".to_owned(), "loc2".to_owned()]]).unwrap();
+        let t = consensus_table(&engines);
+        assert!(
+            t[0].contains("ROVER of a, b, c (the scored one left out)"),
+            "{}",
+            t[0]
+        );
+        // `loc` is no voter: it is scored against a, b, c and is wrong once.
+        assert!(
+            row(&t, "loc").contains("\t33.33\t1/0/0\t"),
+            "{}",
+            row(&t, "loc")
+        );
+        // Times are summed per record (one record here: 10 + 10).
+        assert!(
+            row(&t, "loc+loc2").ends_with("\t20\t20"),
+            "{}",
+            row(&t, "loc+loc2")
+        );
+        assert!(set_reference(&mut engines, &strs(&["a", "nobody"])).is_err());
+    }
+
+    #[test]
+    fn an_external_engine_with_the_name_of_a_model_is_an_error() {
+        let one: &[&str] = &["a"];
+        let mut engines = runs_named(&[("turbo", one)]);
+        let heard = |t: &str| vec![rover::heard(t)];
+        add_external(&mut engines, vec![("cloud".to_owned(), heard("a"))]).unwrap();
+        assert_eq!(engines.names, ["turbo", "cloud"]);
+        let e = add_external(&mut engines, vec![("turbo".to_owned(), heard("a"))]).unwrap_err();
+        assert!(e.to_string().contains("\"turbo\""), "{e}");
+    }
+
+    /// A folder under the system temp dir that is removed when the test ends, even by a panic.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oxi-bench-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn engine_texts_are_found_by_file_name_and_a_short_engine_is_left_out() {
+        let dir = Scratch::new("engines");
+        let ids = strs(&["2026-11-13/134501-123", "2026-11-14/090000-001"]);
+        for (file, text) in [
+            ("2026-11-13_134501-123.cloud.txt", "Hello, World"),
+            ("2026-11-14_090000-001.cloud.txt", "again"),
+            ("2026-11-13_134501-123.local-a.txt", "hello"),
+            // `local-a` has no text for the second id; another record's file is no help.
+            ("2026-11-15_000000-000.local-a.txt", "x"),
+            ("notes.txt", "x"),
+        ] {
+            fs::write(dir.0.join(file), text).unwrap();
+        }
+        let found = external_engines(&dir.0, &ids).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "cloud");
+        let words: Vec<Vec<&str>> = found[0]
+            .1
+            .iter()
+            .map(|r| r.iter().map(|h| h.word.as_str()).collect())
+            .collect();
+        assert_eq!(words, [vec!["hello", "world"], vec!["again"]]);
+    }
+
+    #[test]
+    fn records_by_id_keep_the_order_and_a_missing_wav_is_an_error() {
+        let dir = Scratch::new("records");
+        let day = dir.0.join("2026-11-13");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("a.wav"), b"").unwrap();
+        fs::write(day.join("b.wav"), b"").unwrap();
+        let ids = dir.0.join("ids.txt");
+        fs::write(&ids, "2026-11-13/b\n\n 2026-11-13/a \n").unwrap();
+        let got = records_by_id(&dir.0, &ids).unwrap();
+        let order: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(order, ["2026-11-13/b", "2026-11-13/a"]);
+        fs::write(&ids, "2026-11-13/a\n2026-11-13/gone\n").unwrap();
+        let Err(e) = records_by_id(&dir.0, &ids) else {
+            panic!("a missing wav must be an error");
+        };
+        assert!(e.to_string().contains("gone.wav"), "{e}");
     }
 
     #[test]
