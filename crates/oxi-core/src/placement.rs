@@ -30,12 +30,24 @@ pub struct VideoMemory {
     pub budget: u64,
     /// What the asking process already uses of it.
     pub used: u64,
+    /// What no process of the machine holds on the card (its dedicated memory less the system-wide
+    /// usage). The budget is the OS's target for this process and does not shrink for other
+    /// processes' plain use (2026-12-10: 11.0 GiB of 12 while others held 4), so a game that fills
+    /// the card shows only here. `None` when the counters are unreadable or the card shares
+    /// system memory.
+    pub adapter_free: Option<u64>,
 }
 
 impl VideoMemory {
+    /// What a new model can take: the smaller of what the OS offers this process and what the
+    /// card has free.
     #[must_use]
     pub const fn free(self) -> u64 {
-        self.budget.saturating_sub(self.used)
+        let own = self.budget.saturating_sub(self.used);
+        match self.adapter_free {
+            Some(card) if card < own => card,
+            _ => own,
+        }
     }
 }
 
@@ -127,10 +139,8 @@ pub struct Placement {
     pub why: Why,
 }
 
-fn gib(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss, reason = "a display figure")]
-    let value = bytes as f64 / f64::from(1u32 << 30);
-    format!("{value:.1} GiB")
+fn mib(bytes: u64) -> String {
+    format!("{} MiB", bytes >> 20)
 }
 
 impl Placement {
@@ -141,14 +151,14 @@ impl Placement {
         match &self.why {
             Why::Short { need, free } => Some(format!(
                 "graphics memory is short ({} free, the model needs {}): running on the processor",
-                gib(*free),
-                gib(need.saturating_add(MARGIN))
+                mib(*free),
+                mib(need.saturating_add(MARGIN))
             )),
             Why::Compact { need, free } => Some(format!(
                 "graphics memory is short ({} free): running the compact file on the graphics card, \
                  the full one needs {}",
-                gib(*free),
-                gib(need.saturating_add(MARGIN))
+                mib(*free),
+                mib(need.saturating_add(MARGIN))
             )),
             Why::CpuFaster => Some("the processor measured faster than the graphics card".into()),
             Why::Pinned | Why::NoGpu | Why::Fits | Why::Unknown | Why::GpuFaster => None,
@@ -273,6 +283,7 @@ mod tests {
         Some(VideoMemory {
             budget: gib_tenths * GIB / 10,
             used: 0,
+            adapter_free: None,
         })
     }
 
@@ -346,8 +357,8 @@ mod tests {
         assert!(matches!(got.why, Why::Short { .. }));
         let note = got.note().unwrap();
         assert!(
-            note.contains("3.0 GiB free")
-                && note.contains("needs 4.0 GiB")
+            note.contains("3072 MiB free")
+                && note.contains("needs 4053 MiB")
                 && note.contains("processor"),
             "{note}"
         );
@@ -371,6 +382,7 @@ mod tests {
         let used = Some(VideoMemory {
             budget: 4 * GIB,
             used: 3 * GIB,
+            adapter_free: None,
         });
         assert_eq!(one(used, TURBO, None).device, None);
 
@@ -381,6 +393,7 @@ mod tests {
                     .checked_add_signed(extra)
                     .unwrap(),
                 used: 0,
+                adapter_free: None,
             };
             one(Some(m), TURBO, None).device
         };
@@ -463,6 +476,38 @@ mod tests {
         assert_eq!(go(&[Some(10.0)], Some(10.5)).device, Some(0));
         // The processor faster, but the card has no measure: the card is tried first.
         assert_eq!(go(&[], Some(15.0)).device, Some(0));
+    }
+
+    #[test]
+    fn another_process_holding_the_card_sends_the_model_to_the_processor_or_its_compact_file() {
+        // The OS still offers this process 11 GiB, but a game holds all but 2 GiB of the card.
+        let squeezed = Some(VideoMemory {
+            budget: 11 * GIB,
+            used: 0,
+            adapter_free: Some(2 * GIB),
+        });
+        assert_eq!(squeezed.unwrap().free(), 2 * GIB);
+        let got = one(squeezed, TURBO, None);
+        assert_eq!((got.device, got.twin), (None, false));
+        let note = got.note().unwrap();
+        assert!(
+            note.contains("2048 MiB free") && note.contains("needs 2371 MiB"),
+            "{note}"
+        );
+        // Its compact file (about 1.2e9 bytes with the margin) still fits in what is left.
+        let got = one(squeezed, TURBO, Some(TURBO_Q5));
+        assert_eq!((got.device, got.twin), (Some(0), true));
+        // The card is empty again: a free card does not lower the OS's own offer.
+        let roomy = Some(VideoMemory {
+            adapter_free: Some(12 * GIB),
+            ..squeezed.unwrap()
+        });
+        assert_eq!(one(roomy, TURBO, None).device, Some(0));
+        let squeezed_by_the_os = Some(VideoMemory {
+            budget: GIB,
+            ..roomy.unwrap()
+        });
+        assert_eq!(one(squeezed_by_the_os, TURBO, None).device, None);
     }
 
     #[test]

@@ -1618,6 +1618,7 @@ fn one_card() -> Sense {
         memory: vec![Some(VideoMemory {
             budget: BUDGET.get(),
             used: 0,
+            adapter_free: None,
         })],
     }
 }

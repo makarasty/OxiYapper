@@ -49,6 +49,7 @@ features = ["proc-macros"] # `#[implement]`; a feature of its own since 0.101
 workspace = true
 features = [
     "Win32_Foundation",                # HWND, LPARAM, HANDLE, CloseHandle, GetLastError
+    "Win32_System_Performance",        # PdhOpenQueryW, PdhGetFormattedCounterArrayW: the card's system-wide graphics memory use (video_memory.rs)
     "Win32_Security",                  # GetTokenInformation, GetSidSubAuthority, SECURITY_ATTRIBUTES
     "Win32_Security_Authorization",    # ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW
     "Win32_Graphics_Gdi",              # CreateDIBSection, MonitorFromWindow, GetMonitorInfoW

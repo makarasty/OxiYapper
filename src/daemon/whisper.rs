@@ -54,7 +54,15 @@ fn sense_hardware() -> Sense {
     let budgets = oxi_platform::video_memory::budgets();
     let memory = gpus
         .iter()
-        .map(|d| placement::adapter_for(&d.description, &budgets).map(|(_, m)| *m))
+        .map(|d| {
+            let (_, m) = placement::adapter_for(&d.description, &budgets)?;
+            // An integrated card draws on system memory: its small dedicated slice says nothing
+            // of what it can take, so only the OS's offer counts for it.
+            Some(VideoMemory {
+                adapter_free: m.adapter_free.filter(|_| !d.uma),
+                ..*m
+            })
+        })
         .collect();
     Sense { gpus, memory }
 }
