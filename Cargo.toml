@@ -61,6 +61,10 @@ slint-build = "=1.19.1"
 i-slint-backend-testing = "=1.19.1"
 sha2 = "0.11"
 ureq = { version = "3.6", default-features = false }
+# ureq 3.6 made aws-lc-rs its default TLS provider; ring is kept (the owner wants a small app,
+# 2026-12-10: no extra C build, well under 1 MB of code against a few MB). ureq is taken without a
+# provider and src/net installs ring (`rustls-no-provider` + this entry).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 proptest = "1.12"
 insta = "1.49"
 embed-resource = "3.0"
@@ -114,7 +118,8 @@ tracing-appender.workspace = true
 ab_glyph.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-ureq = { workspace = true, features = ["rustls"] }
+ureq = { workspace = true, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls.workspace = true
 
 # Icon and manifest into the Windows executable (build.rs).
 [build-dependencies]
