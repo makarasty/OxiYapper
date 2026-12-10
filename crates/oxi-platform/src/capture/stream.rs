@@ -367,6 +367,10 @@ trait Sink {
     fn voice_seen(&self) -> bool {
         false
     }
+    /// The next finished piece ([`Pipeline::take_piece`]).
+    fn take_piece(&mut self) -> Option<Vec<f32>> {
+        None
+    }
     /// The recording was cancelled: nothing of it is kept.
     fn cancel(self)
     where
@@ -392,6 +396,8 @@ impl Sink for Pipeline {
             spool: None,
             trim: f.trim,
             stats: f.stats,
+            pieces: f.pieces,
+            tail: f.tail,
         })
     }
 
@@ -401,6 +407,10 @@ impl Sink for Pipeline {
 
     fn voice_seen(&self) -> bool {
         Pipeline::voice_seen(self)
+    }
+
+    fn take_piece(&mut self) -> Option<Vec<f32>> {
+        Pipeline::take_piece(self)
     }
 }
 
@@ -425,6 +435,10 @@ impl<S: Sink> Sink for Spooled<S> {
 
     fn voice_seen(&self) -> bool {
         self.inner.voice_seen()
+    }
+
+    fn take_piece(&mut self) -> Option<Vec<f32>> {
+        self.inner.take_piece()
     }
 
     fn finish(self) -> Result<Recorded, AudioError> {
@@ -519,9 +533,14 @@ impl Drain<'_> {
                 failed = Some(e);
                 self.meter.clear();
                 notify(CaptureEvent::Failed);
-            } else if !heard && !stopping && sink.speech_started() {
-                heard = true;
-                notify(CaptureEvent::SpeechHeard);
+            } else {
+                if !heard && !stopping && sink.speech_started() {
+                    heard = true;
+                    notify(CaptureEvent::SpeechHeard);
+                }
+                while let Some(piece) = sink.take_piece() {
+                    notify(CaptureEvent::Piece(piece));
+                }
             }
             if stopping {
                 break;

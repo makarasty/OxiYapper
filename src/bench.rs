@@ -32,9 +32,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use oxi_core::audio;
+use oxi_core::audio::{self, PieceRule};
 use oxi_core::config::{Audio, AudioCtx};
 use oxi_core::device::DeviceChoice;
+use oxi_core::dictionary;
 use oxi_core::history::{self, Meta, Status};
 use oxi_core::rover::{self, Agreed, Heard};
 use oxi_core::strings;
@@ -92,6 +93,12 @@ struct Args {
     /// `--bands 2-5:17,5-15:17`: seconds `min-max` (max excluded) and how many records of each, in
     /// place of `--min-s`/`--max-s`/`--limit`.
     bands: Vec<Band>,
+    /// `--pipeline`: a `--consensus` run sends each record through the capture pipeline (trim,
+    /// normalise) as a dictation would, not the stored wav as it is.
+    pipeline: bool,
+    /// `--stream 800:6000,...`: piece rules (pause ms, shortest piece ms) a `--pipeline` run also
+    /// decodes each record by, piece after piece (ROADMAP R7.3).
+    stream: Vec<PieceRule>,
 }
 
 /// A length band of a `--bands` selection: seconds from, seconds to (excluded), records.
@@ -122,6 +129,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
     let (mut ctx, mut min_s, mut max_s, mut limit) = (Ctx::Full, 0, u64::MAX, 20);
     let mut timings = None;
     let (mut models, mut consensus, mut bands) = (Vec::new(), false, Vec::new());
+    let (mut pipeline, mut stream) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -132,8 +140,10 @@ fn parse_args(args: &[String]) -> Result<Args> {
             "--no-text" => no_text = true,
             "--history" => history = true,
             "--consensus" => consensus = true,
+            "--pipeline" => pipeline = true,
             "--model" | "--prompt-file" | "--gpu" | "--lang" | "--cut-end-ms" | "--ctx"
-            | "--min-s" | "--max-s" | "--limit" | "--timings" | "--models" | "--bands" => {
+            | "--min-s" | "--max-s" | "--limit" | "--timings" | "--models" | "--bands"
+            | "--stream" => {
                 let value = it
                     .next()
                     .with_context(|| format!("{arg} needs a value\n{USAGE}"))?;
@@ -148,6 +158,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
                     "--timings" => timings = Some(parse_timing(value)?),
                     "--models" => models = value.split(',').map(PathBuf::from).collect(),
                     "--bands" => bands = parse_bands(value)?,
+                    "--stream" => stream = parse_stream(value)?,
                     "--ctx" => {
                         ctx = match value.as_str() {
                             "full" => Ctx::Full,
@@ -173,6 +184,10 @@ fn parse_args(args: &[String]) -> Result<Args> {
     if !bands.is_empty() && !history {
         bail!("--bands needs --history\n{USAGE}");
     }
+    pipeline |= !stream.is_empty();
+    if pipeline && !consensus {
+        bail!("--pipeline and --stream need --consensus\n{USAGE}");
+    }
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
         // shortcut: no default model, the models dir needs the platform paths (M4); add then.
@@ -196,7 +211,24 @@ fn parse_args(args: &[String]) -> Result<Args> {
         models,
         consensus,
         bands,
+        pipeline,
+        stream,
     })
+}
+
+/// `800:6000,500:3000`: pause ms and shortest piece ms of each piece rule.
+fn parse_stream(value: &str) -> Result<Vec<PieceRule>> {
+    let rule = |s: &str| -> Option<PieceRule> {
+        let (pause, min) = s.split_once(':')?;
+        Some(PieceRule {
+            pause: Millis(pause.parse().ok().filter(|&p| p > 0)?),
+            min_piece: Millis(min.parse().ok()?),
+        })
+    };
+    value
+        .split(',')
+        .map(|s| rule(s).with_context(|| format!("--stream is <pause ms>:<min ms>,..., not {s:?}")))
+        .collect()
 }
 
 /// `2-5:17,5-15:17`: seconds from-to (to excluded) and a record count, one band after the other.
@@ -685,6 +717,246 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
     Ok(())
 }
 
+/// One record as the capture pipeline gives it at key-up, and, with a piece rule, the pieces it
+/// handed out while recording (each with the input ms at which it went) and the tail.
+struct Cut {
+    whole: Vec<f32>,
+    pieces: Vec<(Vec<f32>, u64)>,
+    tail: Option<Vec<f32>>,
+}
+
+/// `mono` (16 kHz) through a [`audio::Pipeline`] in 20 ms windows as capture feeds it; `None`
+/// when the pipeline finds nothing to send to whisper (nothing heard).
+fn cut_record(mono: &[f32], opts: &Audio, rule: Option<PieceRule>) -> Option<Cut> {
+    let opts = Audio {
+        pieces: rule,
+        ..opts.clone()
+    };
+    let mut p = audio::Pipeline::new(audio::SAMPLE_RATE, &opts).ok()?;
+    let (mut pieces, mut pushed) = (Vec::new(), 0);
+    for window in mono.chunks(audio::CHUNK_SAMPLES) {
+        p.push(window).ok()?;
+        pushed += window.len();
+        while let Some(piece) = p.take_piece() {
+            pieces.push((piece, pushed as u64 / 16));
+        }
+    }
+    let f = p.finish_with_stats().ok()?;
+    Some(Cut {
+        whole: f.samples,
+        pieces,
+        tail: f.tail,
+    })
+}
+
+/// The pieces of `cut` decoded in order, each prompted with the dictionary prompt and the text of
+/// the pieces before it ([`dictionary::piece_prompt`]), then the tail: the joined transcript, the
+/// ms each piece took and the ms of the tail (0 when it is empty).
+fn decode_pieces(
+    engine: &mut Engine,
+    cut: &Cut,
+    args: &Args,
+    assets: &TextAssets,
+) -> Result<(oxi_whisper::Transcript, Vec<u128>, u128)> {
+    let mut joined = oxi_whisper::Transcript::default();
+    let mut took = Vec::new();
+    let mut tail_ms = 0;
+    let tail = cut.tail.as_deref().unwrap_or_default();
+    let parts = cut.pieces.iter().map(|(p, _)| p.as_slice()).chain([tail]);
+    for (k, clip) in parts.enumerate() {
+        if clip.is_empty() {
+            continue;
+        }
+        let before: String = joined.segments.iter().map(|s| s.text.as_str()).collect();
+        let prompt = dictionary::piece_prompt(&assets.prompt, &before);
+        let started = Instant::now();
+        let t = engine.transcribe(clip, args.lang, &prompt)?;
+        let ms = started.elapsed().as_millis();
+        if k < cut.pieces.len() {
+            took.push(ms);
+        } else {
+            tail_ms = ms;
+        }
+        joined.segments.extend(t.segments);
+    }
+    Ok((joined, took, tail_ms))
+}
+
+/// Ms from key-up (`end_ms` of input) to the text, when piece `k` can start once it is handed
+/// out (`ready`) and the one before it is done, one at a time, and the tail goes last.
+fn key_up_delay(ready: &[u64], took: &[u128], end_ms: u64, tail_ms: u128) -> u128 {
+    let free = ready
+        .iter()
+        .zip(took)
+        .fold(0_u128, |free, (&r, &d)| free.max(u128::from(r)) + d);
+    free.saturating_sub(u128::from(end_ms)) + tail_ms
+}
+
+/// What one `--pipeline` run found per model and variant (0 the whole clip, then each `--stream`
+/// rule): the words of each record, the key-up delay of each, and how many pieces went out.
+struct StreamRuns {
+    names: Vec<String>,
+    words: Vec<Vec<Vec<Vec<Heard>>>>,
+    delays: Vec<Vec<Vec<u128>>>,
+    pieces: Vec<Vec<usize>>,
+}
+
+impl StreamRuns {
+    /// ROVER of the whole-clip runs of the models `keep` lets in, in name order.
+    fn reference(&self, rec: usize, keep: impl Fn(usize) -> bool) -> Vec<Agreed> {
+        let mut order: Vec<usize> = (0..self.names.len()).filter(|&k| keep(k)).collect();
+        order.sort_by(|&a, &b| self.names[a].cmp(&self.names[b]));
+        let seqs: Vec<Vec<Heard>> = order
+            .iter()
+            .map(|&k| self.words[k][0][rec].clone())
+            .collect();
+        rover::consensus(&seqs)
+    }
+}
+
+/// The table of a `--pipeline` run, numbers only: per model and variant the word errors against
+/// the ROVER of all models' whole-clip runs, against that of the other models only (the scored
+/// model has no vote, so its whole and streamed runs meet the same judge), the words that differ
+/// from its own whole-clip run, the pieces and the key-up delay.
+#[allow(clippy::cast_precision_loss, reason = "counts are tiny")]
+fn stream_table(runs: &StreamRuns, rules: &[PieceRule]) -> Vec<String> {
+    let mut out = vec![
+        "model\tvariant\tWER % (all)\tsub/ins/del\tWER % (others)\tsub/ins/del\tscored (others)\t\
+         words changed vs whole\tpieces\tkey-up p50 ms\tkey-up p95 ms"
+            .to_owned(),
+    ];
+    let words = |h: &[Heard]| h.iter().map(|h| h.word.clone()).collect::<Vec<_>>();
+    for (m, name) in runs.names.iter().enumerate() {
+        for v in 0..=rules.len() {
+            let (mut all, mut others, mut changed) =
+                (rover::Wer::default(), rover::Wer::default(), 0);
+            for (rec, hyp) in runs.words[m][v].iter().enumerate() {
+                let hyp = words(hyp);
+                all.add(&rover::score(&runs.reference(rec, |_| true), &hyp).main);
+                others.add(&rover::score(&runs.reference(rec, |k| k != m), &hyp).main);
+                changed += rover::wer(&words(&runs.words[m][0][rec]), &hyp).errors();
+            }
+            let mut delays = runs.delays[m][v].clone();
+            delays.sort_unstable();
+            let variant = rules.get(v.wrapping_sub(1)).map_or_else(
+                || "whole".to_owned(),
+                |r| format!("stream {}:{}", r.pause.0, r.min_piece.0),
+            );
+            out.push(format!(
+                "{name}\t{variant}\t{:.2}\t{}/{}/{}\t{:.2}\t{}/{}/{}\t{}\t{changed}\t{}\t{}\t{}",
+                100.0 * all.rate(),
+                all.sub,
+                all.ins,
+                all.del,
+                100.0 * others.rate(),
+                others.sub,
+                others.ins,
+                others.del,
+                others.words,
+                runs.pieces[m][v],
+                percentile(&delays, 50),
+                percentile(&delays, 95),
+            ));
+        }
+    }
+    out
+}
+
+/// `--consensus --pipeline [--stream ...]`: each record through the capture pipeline as a
+/// dictation is (trim and normalise as `args.audio` says), each model decodes the whole clip and,
+/// per piece rule, the pieces one by one as streaming would; numbers only.
+fn run_stream(args: &Args, assets: &TextAssets) -> Result<()> {
+    let records = select_records(args)?;
+    let clips: Vec<Vec<f32>> = records
+        .iter()
+        .filter_map(|r| read_wav_mono_f32(&r.wav).ok())
+        .filter(|(_, rate)| *rate == audio::SAMPLE_RATE)
+        .map(|(mono, _)| mono)
+        .collect();
+    if clips.is_empty() {
+        bail!("no readable records");
+    }
+    let audio_ms: usize = clips.iter().map(Vec::len).sum::<usize>() / 16;
+    let whole: Vec<Option<Cut>> = clips
+        .iter()
+        .map(|c| cut_record(c, &args.audio, None))
+        .collect();
+    let kept_ms: usize = whole.iter().flatten().map(|c| c.whole.len()).sum::<usize>() / 16;
+    println!(
+        "records {} selected, {} readable; audio {audio_ms} ms; trim cut {} ms; nothing heard {}",
+        records.len(),
+        clips.len(),
+        audio_ms - kept_ms,
+        whole.iter().filter(|c| c.is_none()).count()
+    );
+    let mut runs = StreamRuns {
+        names: Vec::new(),
+        words: Vec::new(),
+        delays: Vec::new(),
+        pieces: Vec::new(),
+    };
+    for model in &args.models {
+        pipeline::verify_hash(model)?;
+        let started = Instant::now();
+        let mut engine = Engine::load(model, &args.gpu)?;
+        let name = model
+            .file_stem()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        println!(
+            "{name}: loaded in {} ms on {}",
+            started.elapsed().as_millis(),
+            engine.info().device.as_deref().unwrap_or("CPU")
+        );
+        // The first run pays one-off costs (kernels, buffers); keep it out of the timings.
+        run_transcript(&mut engine, AudioCtx::Full, &clips[0], args, assets)?;
+        let variants = args.stream.len() + 1;
+        let mut words = vec![Vec::new(); variants];
+        let mut delays = vec![Vec::new(); variants];
+        let mut pieces = vec![0; variants];
+        for (clip, cut) in clips.iter().zip(&whole) {
+            let Some(cut) = cut else {
+                for v in 0..variants {
+                    words[v].push(Vec::new());
+                    delays[v].push(0);
+                }
+                continue;
+            };
+            let (ms, t) = run_transcript(&mut engine, AudioCtx::Full, &cut.whole, args, assets)?;
+            let whole_words = heard_words(&t, assets);
+            words[0].push(whole_words.clone());
+            delays[0].push(ms);
+            for (v, rule) in args.stream.iter().enumerate() {
+                let streamed = cut_record(clip, &args.audio, Some(*rule));
+                match streamed.filter(|s| !s.pieces.is_empty()) {
+                    // No piece went out: key-up sends the whole clip, as above.
+                    None => {
+                        words[v + 1].push(whole_words.clone());
+                        delays[v + 1].push(ms);
+                    }
+                    Some(s) => {
+                        let (t, took, tail_ms) = decode_pieces(&mut engine, &s, args, assets)?;
+                        let ready: Vec<u64> = s.pieces.iter().map(|p| p.1).collect();
+                        let end_ms = clip.len() as u64 / 16;
+                        words[v + 1].push(heard_words(&t, assets));
+                        delays[v + 1].push(key_up_delay(&ready, &took, end_ms, tail_ms));
+                        pieces[v + 1] += s.pieces.len();
+                    }
+                }
+            }
+        }
+        drop(engine);
+        runs.names.push(name);
+        runs.words.push(words);
+        runs.delays.push(delays);
+        runs.pieces.push(pieces);
+    }
+    for line in stream_table(&runs, &args.stream) {
+        println!("{line}");
+    }
+    println!("limit: an error every model makes is not seen");
+    Ok(())
+}
+
 /// `live`, `tokens`, or a registry model id (`turbo`, `large-v3`, `tiny`) for its DTW preset.
 fn parse_timing(value: &str) -> Result<BenchTiming> {
     match value {
@@ -931,6 +1203,9 @@ pub fn run(args: &[String]) -> Result<()> {
         None => TextAssets::default(),
     };
 
+    if args.consensus && args.pipeline {
+        return run_stream(&args, &assets);
+    }
     if args.consensus {
         return run_consensus(&args, &assets);
     }

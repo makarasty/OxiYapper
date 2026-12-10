@@ -117,6 +117,7 @@ static ENTRIES: &[Entry] = &[
     row(Model, 2, "Run the model on", r"Where the model does its work. Auto picks the graphics card when there is one, else the processor. A graphics card is much faster; the processor works everywhere.", "run on gpu graphics card cpu processor device vulkan cuda"),
     row(Model, 2, "Free memory after", r"Takes the model out of memory when you have not dictated for this long. The next dictation then starts a little slower.", "unload after idle ram vram"),
     row(Model, 2, "Load the model at start", r"Loads the model when the app starts, so even the first dictation starts at once. Off: it loads when you first dictate.", "preload ready memory ram vram always"),
+    row(Model, 2, "Transcribe while I speak", r"Turns what you said into text at each pause while you keep talking, so the text is there right after you let go. Off: all of it is transcribed after you let go.", "stream streaming live pieces latency delay faster"),
     row(Model, 2, "Speed tuning", r"For experts. Auto means the app decides: the grey value is what it uses now.", "recognition reset to auto"),
     row(Model, 2, "Processor use", r"How many processor threads transcription may use. Auto: 4 now, a graphics card does the heavy work. Max: all of them, the fastest, other programs may slow down. Half: half of them.", "cpu cores"),
     row(Model, 2, "Speed boost", r"A quicker way to compute (flash attention). Auto: on now, a graphics card is in use. Changing it loads the model again for the next dictation.", ""),

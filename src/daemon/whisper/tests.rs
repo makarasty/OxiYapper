@@ -329,7 +329,65 @@ fn job(w: &mut TestWorker) {
         job: JobId(1),
         samples: vec![0.0; 16],
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
+        streamed: None,
     });
+}
+
+/// ROADMAP R7.3: pieces decoded while recording, then only the tail at the job; the whole clip
+/// whenever the pieces did not all come through.
+#[test]
+fn streamed_pieces_leave_only_the_tail_and_a_broken_chain_runs_whole() {
+    let (r, s) = (rig("stream"), Script::new());
+    let (mut w, rx) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Cpu)));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(event(&rx), Event::ModelLoaded);
+    let piece = |w: &mut TestWorker, session, v: f32| {
+        let profile = Box::new(oxi_core::paste::profile(&w.cfg, ""));
+        w.handle(WhisperCmd::Piece {
+            session,
+            samples: vec![v; 16_000],
+            profile,
+        });
+    };
+    let transcribe = |w: &mut TestWorker, session, pieces| {
+        w.phase.store(Phase::Transcribing);
+        let profile = Box::new(oxi_core::paste::profile(&w.cfg, ""));
+        w.handle(WhisperCmd::Transcribe {
+            job: JobId(1),
+            samples: vec![0.0; 48_000],
+            profile,
+            streamed: Some(Streamed {
+                session,
+                pieces,
+                tail: vec![3.0; 16_000],
+            }),
+        });
+    };
+    w.phase.store(Phase::Recording);
+    piece(&mut w, 1, 1.0);
+    piece(&mut w, 1, 2.0);
+    transcribe(&mut w, 1, 2);
+    assert_eq!(text(&rx).as_deref(), Some("hello hello hello "));
+    let heard = s.heard.borrow().clone();
+    assert_eq!(
+        heard,
+        [vec![1.0; 16_000], vec![2.0; 16_000], vec![3.0; 16_000]]
+    );
+    // A piece the coordinator counted but whisper never got: the whole clip.
+    s.heard.borrow_mut().clear();
+    w.phase.store(Phase::Recording);
+    piece(&mut w, 2, 1.0);
+    transcribe(&mut w, 2, 2);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(s.heard.borrow().last(), Some(&vec![0.0; 48_000]));
+    // A piece cancelled under it (every job cancelled: Idle) marks the chain: whole again.
+    s.heard.borrow_mut().clear();
+    w.phase.store(Phase::Idle);
+    piece(&mut w, 3, 1.0);
+    transcribe(&mut w, 3, 1);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    assert_eq!(s.heard.borrow().last(), Some(&vec![0.0; 48_000]));
 }
 
 #[test]
@@ -348,6 +406,7 @@ fn a_profile_picks_the_model_per_dictation_and_the_configured_one_comes_back() {
         job: JobId(1),
         samples: vec![0.0; 16],
         profile: Box::new(other),
+        streamed: None,
     });
     assert_eq!(event(&rx), Event::ModelFellBack("tiny".into()));
     assert_eq!(text(&rx).as_deref(), Some("hello "));
@@ -386,6 +445,7 @@ fn an_apps_model_that_fails_to_load_falls_back_to_the_configured_one() {
         job: JobId(1),
         samples: vec![0.0; 16],
         profile,
+        streamed: None,
     });
     assert_eq!(event(&rx), Event::ModelFellBack("tiny".into()));
     assert_eq!(text(&rx).as_deref(), Some("hello "));
@@ -408,6 +468,7 @@ fn an_apps_model_that_fails_to_load_falls_back_to_the_configured_one() {
             job: JobId(2),
             samples: vec![0.0; 16],
             profile,
+            streamed: None,
         });
         assert_eq!(event(&rx), Event::ModelFellBack("tiny".into()));
         assert_eq!(text(&rx).as_deref(), Some("hello "));
@@ -478,6 +539,7 @@ fn the_apps_model_loads_at_key_down_and_its_job_loads_nothing() {
         job: JobId(1),
         samples: vec![0.0; 16],
         profile,
+        streamed: None,
     });
     assert_eq!(text(&rx).as_deref(), Some("hello "));
     assert_eq!(s.calls().len(), 2, "the job found it loaded");
@@ -535,6 +597,7 @@ fn a_rule_can_turn_the_replace_rules_off_for_one_app() {
         job: JobId(2),
         samples: vec![0.0; 16],
         profile: Box::new(bare),
+        streamed: None,
     });
     assert_eq!(text(&rx).as_deref(), Some("hello "));
     job(&mut w);
@@ -589,6 +652,7 @@ fn a_dictation_reports_whispers_progress_and_stops_when_cancelled() {
         job: JobId(2),
         samples: vec![0.0; 16],
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
+        streamed: None,
     });
     assert_eq!(text(&rx), None);
     assert_eq!(s.calls().len(), 1, "no reload after a cancel");
@@ -1190,6 +1254,7 @@ fn an_engine_killed_for_ignoring_a_cancel_is_not_kept() {
         job: JobId(1),
         samples: vec![0.0; 16],
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
+        streamed: None,
     });
     assert_eq!(text(&rx), None);
     assert_eq!(event(&rx), Event::ModelDropped, "the machine is told");
@@ -1632,6 +1697,7 @@ fn tiny_model_transcribes_jfk_through_the_worker() {
         job: JobId(7),
         samples,
         profile: Box::new(oxi_core::paste::profile(&w.cfg, "")),
+        streamed: None,
     });
     let got = text(&rx).unwrap().to_lowercase();
     assert!(
