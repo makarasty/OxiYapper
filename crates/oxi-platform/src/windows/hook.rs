@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::input::MODIFIERS;
 use super::keys;
-use super::ring::{self, Ring};
+use super::ring::{self, Consumer, Producer};
 
 /// `dwExtraInfo` of every key `OxiYapper` injects ("OXIY"): the hook passes such keys untracked.
 pub const INJECT_TAG: usize = 0x4F58_4959;
@@ -114,14 +114,14 @@ thread_local! {
 /// Where the callback puts machine events: a ring that exists from the start, so the callback never
 /// allocates, and an auto-reset event that wakes [`Relay`], which hands them on in order.
 struct EventOut {
-    ring: Arc<Ring<Event>>,
+    ring: Producer<Event>,
     /// The `HANDLE` of the event, as a number (`HANDLE` is not `Send`).
     wake: usize,
 }
 
 impl EventOut {
     /// False when the ring was full and the event is lost (counted in the ring).
-    fn send(&self, event: Event) -> bool {
+    fn send(&mut self, event: Event) -> bool {
         let kept = self.ring.push(event);
         // SAFETY: the handle is open for as long as the owning `Relay` lives, which outlives the
         // hook thread; a failed call only delays the relay until the next event.
@@ -139,7 +139,7 @@ struct Relay {
 }
 
 impl Relay {
-    fn start(ring: Arc<Ring<Event>>, to: Sender<Event>) -> io::Result<Self> {
+    fn start(mut ring: Consumer<Event>, to: Sender<Event>) -> io::Result<Self> {
         // SAFETY: no security attributes, no name; an auto-reset event that starts unsignalled.
         let wake = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
         if wake.is_null() {
@@ -211,8 +211,8 @@ impl Hook {
         on_event: Sender<Event>,
         on_captured: Sender<(Key, bool)>,
     ) -> io::Result<HookHandle> {
-        let ring = Arc::new(Ring::new(ring::CAPACITY));
-        let relay = Relay::start(Arc::clone(&ring), on_event)?;
+        let (ring, events) = ring::ring(ring::CAPACITY);
+        let relay = Relay::start(events, on_event)?;
         let state = State {
             tracker: Tracker::new(chord),
             phase,
@@ -351,13 +351,18 @@ fn apply(command: Command, hook: &mut HHOOK) {
         });
         HOOKED.store(!hook.is_null(), Ordering::Relaxed);
     }
+    let mut moved = false;
     STATE.with_borrow_mut(|state| {
         let Some(s) = state.as_mut() else { return };
         match command {
             Command::SetChord(chord) => {
+                let old = s.tracker.chord().buffer_span();
                 s.tracker.set_chord(chord);
-                // The old buffer's page stays pinned (a page or two per change); the new one's is added.
-                pin_chord(&s.tracker);
+                // A new chord is a new buffer: its pages are pinned, the old buffer's are let go.
+                if s.tracker.chord().buffer_span() != old {
+                    super::pin::unpin(old.0, old.1);
+                    moved = true;
+                }
             }
             Command::SetEscCancels(on) => s.tracker.set_esc_cancels(on),
             Command::SetCapture { on, swallow } => {
@@ -377,6 +382,10 @@ fn apply(command: Command, hook: &mut HHOOK) {
             }
         }
     });
+    // The unpin may have let go of a neighbour that shared a page: everything is pinned again.
+    if moved {
+        pin_hot_pages();
+    }
 }
 
 /// Locks what the callback touches into the working set, so neither the daemon's idle trim
@@ -388,6 +397,7 @@ fn apply(command: Command, hook: &mut HHOOK) {
 fn pin_hot_pages() {
     use super::pin::{pin, pin_stack_top};
     pin_stack_top();
+    super::pin::pin_thread_block();
     STATE.with(|cell| {
         pin(ptr::from_ref(cell) as usize, size_of_val(cell));
         if let Ok(state) = cell.try_borrow()
@@ -565,10 +575,10 @@ mod tests {
 
     /// Puts a tracker on the Ctrl+Alt+Shift+F24 chord into this thread's `STATE`, as the hook thread
     /// does, and returns the consumer end of its event ring (no wake event: nobody waits on it).
-    fn install_test_state() -> Arc<Ring<Event>> {
+    fn install_test_state() -> Consumer<Event> {
         let chord =
             Chord::parse(&["Ctrl".into(), "Alt".into(), "Shift".into(), "F24".into()]).unwrap();
-        let ring = Arc::new(Ring::new(ring::CAPACITY));
+        let (ring, events) = ring::ring(ring::CAPACITY);
         let (captured, keep) = mpsc::channel();
         std::mem::forget(keep);
         STATE.with(|cell| {
@@ -576,14 +586,11 @@ mod tests {
                 tracker: Tracker::new(chord),
                 phase: PhaseCell::default(),
                 capture_swallow: false,
-                on_event: EventOut {
-                    ring: Arc::clone(&ring),
-                    wake: 0,
-                },
+                on_event: EventOut { ring, wake: 0 },
                 on_captured: captured,
             });
         });
-        ring
+        events
     }
 
     /// Whether the page holding `addr` is in this process's working set.
@@ -615,10 +622,10 @@ mod tests {
     /// drop right after the last send still delivers all of it.
     #[test]
     fn the_relay_hands_a_burst_on_in_order() {
-        let ring = Arc::new(Ring::new(ring::CAPACITY));
+        let (ring, events) = ring::ring(ring::CAPACITY);
         let (tx, rx) = mpsc::channel();
-        let relay = Relay::start(Arc::clone(&ring), tx).unwrap();
-        let out = EventOut {
+        let relay = Relay::start(events, tx).unwrap();
+        let mut out = EventOut {
             ring,
             wake: relay.wake,
         };
@@ -641,36 +648,43 @@ mod tests {
             }));
     }
 
-    /// R7.1 review: a full working-set trim (stronger than the daemon's) leaves what the callback
-    /// touches in the working set, while pages that are not pinned go.
+    /// R7.1 review: the daemon's own trim walk leaves what the callback touches in the working set
+    /// (the thread's TEB, the PEB and the TLS array too), while pages that are not pinned go.
     #[test]
-    fn pinned_hook_pages_stay_resident_through_a_full_trim() {
+    fn pinned_hook_pages_stay_resident_through_the_trim() {
+        use super::super::pin;
         use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
-        let ring = install_test_state();
+        let _events = install_test_state();
         pin_hot_pages();
         let control = vec![7u8; 128 * 4096];
         std::hint::black_box(&control);
-        super::super::trim_working_set();
+        super::super::trim_private_pages(|| true);
         let (mut low, mut high) = (0usize, 0usize);
         // SAFETY: two valid out-pointers.
         unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
         let state = STATE.with(|cell| ptr::from_ref(cell) as usize);
-        let chord = STATE.with(|cell| {
+        let (chord, ring_state, ring_slots) = STATE.with(|cell| {
             let s = cell.borrow();
-            s.as_ref().unwrap().tracker.chord().buffer_span().0
+            let s = s.as_ref().unwrap();
+            (
+                s.tracker.chord().buffer_span().0,
+                s.on_event.ring.state_span(),
+                s.on_event.ring.slots_span(),
+            )
         });
+        let teb = pin::teb();
         for (what, addr) in [
             ("state cell", state),
             ("chord buffer", chord),
             ("stack top", high - 8),
             ("stack, 32 KB down", high - 32 * 1024),
             ("own-key counter", ptr::from_ref(&OWN_KEYS) as usize),
-            ("ring counters", ring.state_span().0),
-            ("ring first slot", ring.slots_span().0),
-            (
-                "ring last slot",
-                ring.slots_span().0 + ring.slots_span().1 - 1,
-            ),
+            ("ring counters", ring_state.0),
+            ("ring first slot", ring_slots.0),
+            ("ring last slot", ring_slots.0 + ring_slots.1 - 1),
+            ("TEB first page", teb),
+            ("TEB last page", teb + 0x1800),
+            ("PEB", pin::peb()),
         ] {
             assert!(resident(addr), "{what} was trimmed");
         }
@@ -692,7 +706,7 @@ mod tests {
     fn trim_probe() {
         const WM_DOWN: usize = 0x0100;
         const WM_UP: usize = 0x0101;
-        let events = install_test_state();
+        let mut events = install_test_state();
         pin_hot_pages();
         let key = |vk: u32, wparam: usize| {
             let event = KBDLLHOOKSTRUCT {
@@ -707,7 +721,7 @@ mod tests {
             at.elapsed()
         };
         let chord_keys = [0xA2, 0xA4, 0xA0, 0x87]; // LCtrl, LAlt, LShift, F24
-        let round = |trim: Option<fn()>| {
+        let mut round = |trim: Option<fn()>| {
             if let Some(trim) = trim {
                 trim();
                 thread::sleep(Duration::from_millis(50));

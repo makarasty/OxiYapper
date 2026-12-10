@@ -61,13 +61,15 @@ fn run(rx: &Receiver<()>, quiet: Duration, trim: impl Fn()) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
+    use std::time::Instant;
 
     use super::*;
 
     const QUIET_TEST: Duration = Duration::from_millis(150);
     const LONG: Duration = Duration::from_secs(5);
 
-    fn start() -> (Sender<()>, Receiver<()>, Arc<AtomicUsize>) {
+    /// The poke channel, the times the trim ran, and how many times it did.
+    fn start() -> (Sender<()>, Receiver<Instant>, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::channel();
         let count = Arc::new(AtomicUsize::new(0));
@@ -75,7 +77,7 @@ mod tests {
         thread::spawn(move || {
             run(&rx, QUIET_TEST, || {
                 seen.fetch_add(1, Ordering::SeqCst);
-                let _ = done_tx.send(());
+                let _ = done_tx.send(Instant::now());
             });
         });
         (tx, done, count)
@@ -91,11 +93,20 @@ mod tests {
     #[test]
     fn pokes_inside_the_quiet_time_give_one_trim_after_the_last() {
         let (tx, done, count) = start();
+        let mut last_poke = None;
         for _ in 0..4 {
+            // Taken before the send, so the trim thread's own wait cannot start earlier.
+            last_poke = Some(Instant::now());
             tx.send(()).unwrap();
             thread::sleep(QUIET_TEST / 3);
         }
-        done.recv_timeout(LONG).unwrap();
+        let last_poke = last_poke.unwrap();
+        let trimmed_at = done.recv_timeout(LONG).unwrap();
+        assert!(
+            trimmed_at.duration_since(last_poke) >= QUIET_TEST,
+            "the trim came {:?} after the last poke",
+            trimmed_at.duration_since(last_poke)
+        );
         assert!(done.recv_timeout(QUIET_TEST * 3).is_err());
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
