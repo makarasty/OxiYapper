@@ -215,6 +215,10 @@ pub enum Event {
     /// to load it again. Only a loaded model is freed: a late event of one already gone must not
     /// free the next.
     GraphicsMemoryLow,
+    /// A model that runs on the processor (or as its compact file) for lack of graphics memory
+    /// has room for the full one on the card again: it is freed once idle, so the next key-down
+    /// places it again. Same handling as [`Event::GraphicsMemoryLow`].
+    GraphicsMemoryRoom,
     ModelFailed(ModelFailure),
     /// New settings; applied when the machine is Idle (item 11).
     ConfigChanged(MachineConfig),

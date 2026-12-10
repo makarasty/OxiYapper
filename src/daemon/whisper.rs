@@ -28,7 +28,7 @@ use oxi_core::strings;
 use oxi_core::text::{Outcome, TextOptions};
 use oxi_core::tuning::{self, SettingsSet};
 use oxi_core::types::Language;
-use oxi_whisper::worker::{Client, MemoryLowHook};
+use oxi_whisper::worker::{Client, Memory, MemoryHook};
 use oxi_whisper::{Cancel, LoadInfo, Placing, Transcript};
 
 use super::cmd::{Inbox, Streamed, TestJob, WhisperCmd};
@@ -45,6 +45,22 @@ const SPARSE_CPS: u64 = 5;
 
 /// A learned speed's key: model file and the device name the engine runs on (`None` is CPU).
 type SpeedKey = (String, Option<String>);
+
+/// The registry id of the compact file a load took in place of `entry`'s model, when the child says
+/// it did; `None` for a custom model, which has no compact file.
+fn twin_loaded(twin: bool, entry: Option<&'static models::ModelEntry>) -> Option<&'static str> {
+    twin.then(|| entry.and_then(|e| models::compact_of(e.id)))
+        .flatten()
+        .map(|e| e.id)
+}
+
+/// Keeps the lowest scale (the fastest run) seen for `key`.
+fn keep_best(best: &mut Vec<(SpeedKey, f32)>, key: &SpeedKey, scale: f32) {
+    match best.iter_mut().find(|(k, _)| k == key) {
+        Some((_, kept)) => *kept = kept.min(scale),
+        None => best.push((key.clone(), scale)),
+    }
+}
 
 /// A finished dictation: the text, whisper's words, the parts held back.
 type Transcribed = (
@@ -193,16 +209,31 @@ pub fn spawn(
              -> anyhow::Result<Client> {
                 let child =
                     child::start_worker().map_err(|e| oxi_whisper::worker::start_error(&e))?;
-                // The child waits for the OS to cut the graphics memory budget while an
-                // Auto-placed model sits on a card; its word reaches the machine, which frees the
-                // model once idle (the child exits, and the next key-down decides again).
-                let on_low: MemoryLowHook = Box::new({
+                // The child waits for the OS to change the graphics memory of an Auto-placed model
+                // (a budget cut while it sits on a card, room back while it runs off one); its
+                // word reaches the machine, which frees the model once idle (the child exits, and
+                // the next key-down places it again).
+                let on_low: MemoryHook = Box::new({
                     let tell = tell.clone();
-                    move |budget, need| {
-                        tracing::warn!(
-                            "graphics memory budget fell to {budget} MiB, the model needs {need} MiB: freeing it"
-                        );
-                        let _ = tell.send(Inbox::Event(Event::GraphicsMemoryLow));
+                    move |told| {
+                        let event = match told {
+                            Memory::Low {
+                                budget_mib,
+                                need_mib,
+                            } => {
+                                tracing::warn!(
+                                    "graphics memory budget fell to {budget_mib} MiB, the model needs {need_mib} MiB: freeing it"
+                                );
+                                Event::GraphicsMemoryLow
+                            }
+                            Memory::Room { free_mib, need_mib } => {
+                                tracing::info!(
+                                    "graphics memory is free again ({free_mib} MiB, the full model needs {need_mib} MiB): placing the model again"
+                                );
+                                Event::GraphicsMemoryRoom
+                            }
+                        };
+                        let _ = tell.send(Inbox::Event(event));
                     }
                 });
                 Ok(Client::load(
@@ -256,6 +287,9 @@ struct Worker<R, L> {
     /// How much slower (or faster) than the first-guess fit each model ran on its device here,
     /// dictations and tests alike, for the estimate a test or History run starts its bar with.
     speeds: Vec<(SpeedKey, f32)>,
+    /// The lowest (fastest) scale of any run per model file and device this session, which is what
+    /// Auto is told ([`Worker::placing`]): a single slow run must not decide the placement.
+    best: Vec<(SpeedKey, f32)>,
     /// The run in hand is a word-times run ([`Worker::word_times`]); a dictation never is.
     want_times: bool,
     /// The model the next `Preload` loads (`UseModel`, from the app in front at key-down).
@@ -351,6 +385,7 @@ where
             reported: None,
             tap: Tap::None,
             speeds: Vec::new(),
+            best: Vec::new(),
             want_times: false,
             next_model: None,
             uses: Uses::ALL,
@@ -930,6 +965,7 @@ where
         // placed, by the child, which alone reads the graphics memory (its DLLs go with it).
         let placing = (reason.is_none() && self.cfg.model.gpu == DeviceChoice::Auto)
             .then(|| self.placing(&model, &models_dir));
+        let placed = placing.is_some();
         let choice = if reason.is_some() {
             DeviceChoice::Cpu
         } else {
@@ -976,12 +1012,11 @@ where
         if matches!(warning, Some(EngineWarning::GpuNotFound { .. })) {
             child::forget_devices();
         }
-        self.twin = info
-            .twin
-            .then(|| model.entry.and_then(|e| models::compact_of(e.id)))
-            .flatten()
-            .map(|e| e.id);
-        self.cpu_reason = reason;
+        self.twin = twin_loaded(info.twin, model.entry);
+        // A failure of a placed load is no verdict on the card: the memory moves (a game
+        // allocated between the read and the upload), and SPEC says the next load decides again.
+        // A card that failed mid-job (`gpu_failed`) and a pinned choice stay pinned.
+        self.cpu_reason = if placed { None } else { reason };
         self.loaded = Some(engine);
         self.loaded_for = Some(self.identity());
         Ok(warning)
@@ -999,8 +1034,10 @@ where
             .filter(|e| matches!(models::status(e, models_dir), models::ModelStatus::Ready))
             .map(|e| models_dir.join(e.file_name));
         let file = self.identity().file;
+        // The best run of the session, not the last: a run while a game held the card at 100 %
+        // must not keep Auto on the processor for good, with the card never timed again.
         let speeds = self
-            .speeds
+            .best
             .iter()
             .filter(|((f, _), _)| *f == file)
             .map(|((_, device), scale)| (device.clone(), realtime_factor(*scale)))
@@ -1391,6 +1428,7 @@ where
             && let Some(key) = key
         {
             let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            keep_best(&mut self.best, &key, learn_first(audio_ms, took));
             match self.speeds.iter_mut().find(|(m, _)| *m == key) {
                 Some((_, s)) => *s = learn(*s, audio_ms, took),
                 None => self.speeds.push((key, learn_first(audio_ms, took))),

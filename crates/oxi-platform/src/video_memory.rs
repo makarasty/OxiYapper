@@ -90,7 +90,9 @@ fn system_usage() -> Option<Vec<(u64, u64)>> {
                     len += 1;
                 }
                 let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, len));
-                let (Some(luid), true) = (luid_of(&name), item.FmtValue.CStatus == 0) else {
+                // PDH_CSTATUS_VALID_DATA (0) and PDH_CSTATUS_NEW_DATA (1) both carry a good value.
+                let (Some(luid), true) = (luid_of(&name), matches!(item.FmtValue.CStatus, 0 | 1))
+                else {
                     continue;
                 };
                 let bytes = u64::try_from(item.FmtValue.Anonymous.largeValue).unwrap_or(0);
@@ -195,11 +197,13 @@ pub struct BudgetWatch {
 const WATCH_STACK: usize = 128 * 1024;
 
 /// Calls `on_change` with the new budget each time the OS changes it for the adapter named
-/// `adapter` (as [`budgets`] names it), on a thread of its own. `None` when the adapter is
-/// not found or the OS refuses the registration.
+/// `adapter` (as [`budgets`] names it; the `nth` of the adapters that go by that name, in DXGI's
+/// order), on a thread of its own. `None` when the adapter is not found or the OS refuses the
+/// registration.
 #[cfg(windows)]
 pub fn watch(
     adapter: &str,
+    nth: usize,
     mut on_change: impl FnMut(VideoMemory) + Send + 'static,
 ) -> Option<BudgetWatch> {
     use std::ffi::c_void;
@@ -215,7 +219,8 @@ pub fn watch(
         .stack_size(WATCH_STACK)
         .spawn(move || {
             let stop = HANDLE(stop_raw as *mut c_void);
-            let Some(Found { adapter, .. }) = adapters().into_iter().find(|a| a.name == name)
+            let Some(Found { adapter, .. }) =
+                adapters().into_iter().filter(|a| a.name == name).nth(nth)
             else {
                 let _ = ready.send(false);
                 return;
@@ -299,6 +304,7 @@ pub struct BudgetWatch;
 #[cfg(not(windows))]
 pub fn watch(
     _adapter: &str,
+    _nth: usize,
     _on_change: impl FnMut(VideoMemory) + Send + 'static,
 ) -> Option<BudgetWatch> {
     None
@@ -332,10 +338,10 @@ mod tests {
         assert!(found.iter().all(|(n, m)| !n.is_empty() && m.budget > 0));
         if let Some((name, _)) = found.first() {
             let started = std::time::Instant::now();
-            let watch = watch(name, |_| {}).expect("the first adapter takes a registration");
+            let watch = watch(name, 0, |_| {}).expect("the first adapter takes a registration");
             drop(watch);
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         }
-        assert!(watch("no such adapter", |_| {}).is_none());
+        assert!(watch("no such adapter", 0, |_| {}).is_none());
     }
 }

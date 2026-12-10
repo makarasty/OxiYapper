@@ -849,10 +849,15 @@ fn gpu_load_error_retries_on_cpu_and_stays_there_until_the_model_setting_changes
     let (r, mut s) = (rig("fallback"), Script::new());
     s.gpu_load_fails = true;
     let (mut w, rx) = worker(&s, &r);
-    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Config(
+        r.cfg(DeviceChoice::Named("Vulkan0".into())),
+    ));
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
-    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Cpu]);
+    assert_eq!(
+        s.calls(),
+        [DeviceChoice::Named("Vulkan0".into()), DeviceChoice::Cpu]
+    );
 
     // Next load goes straight to CPU.
     w.handle(WhisperCmd::Unload);
@@ -938,12 +943,17 @@ fn engine_that_fell_back_to_cpu_itself_pins_cpu() {
     let (r, mut s) = (rig("silent"), Script::new());
     s.silent_cpu = true;
     let (mut w, rx) = worker(&s, &r);
-    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Config(
+        r.cfg(DeviceChoice::Named("Vulkan0".into())),
+    ));
     w.handle(WhisperCmd::Preload);
     let _ = event(&rx);
     w.handle(WhisperCmd::Unload);
     w.handle(WhisperCmd::Preload);
-    assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Cpu]);
+    assert_eq!(
+        s.calls(),
+        [DeviceChoice::Named("Vulkan0".into()), DeviceChoice::Cpu]
+    );
 }
 
 #[test]
@@ -973,7 +983,9 @@ fn cpu_fallback_is_reported_across_unloads_until_the_setting_changes() {
     let (r, mut s) = (rig("warn"), Script::new());
     s.gpu_load_fails = true;
     let (mut w, rx) = worker(&s, &r);
-    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Config(
+        r.cfg(DeviceChoice::Named("Vulkan0".into())),
+    ));
     w.handle(WhisperCmd::Preload);
     w.handle(WhisperCmd::Preload);
     assert_eq!(warnings(&rx), [Some(oom())], "sent once");
@@ -1771,15 +1783,68 @@ fn only_auto_is_placed_by_the_child_and_a_note_pins_nothing() {
 }
 
 #[test]
-fn a_failed_card_load_is_retried_on_the_processor_unplaced_and_pins_it() {
+fn a_failed_placed_load_runs_on_the_processor_but_pins_nothing() {
     let (r, mut s) = (rig("autofail"), Script::new());
     s.gpu_load_fails = true;
-    let (mut w, _inbox) = worker(&s, &r);
+    let (mut w, inbox) = worker(&s, &r);
     w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
     w.handle(WhisperCmd::Preload);
     assert_eq!(s.calls(), [DeviceChoice::Auto, DeviceChoice::Cpu]);
     assert!(s.placings.borrow()[0].is_some() && s.placings.borrow()[1].is_none());
+    // The failure is said, not kept: a game that allocated between the read and the upload is no
+    // verdict on the card, so the next load places again (SPEC round 7).
+    let (_, warnings) = status_messages(&inbox);
+    assert_eq!(warnings.last(), Some(&Some(oom())));
+    assert_eq!(w.cpu_reason, None);
+    w.handle(WhisperCmd::Unload);
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls()[2], DeviceChoice::Auto);
+    assert!(s.placings.borrow()[2].is_some());
+    // A card that fails in the middle of a job is another matter and stays pinned.
+    w.handle(WhisperCmd::Unload);
+    assert!(w.ensure_loaded(Some("lost".into())).is_ok());
     assert!(w.cpu_reason.is_some());
+}
+
+#[test]
+fn only_the_best_run_of_a_session_tells_auto_how_fast_a_device_is() {
+    let key: SpeedKey = ("m.bin".to_owned(), Some("Vulkan0".to_owned()));
+    let mut best = Vec::new();
+    keep_best(&mut best, &key, 0.5);
+    // A run while a game held the card at 100 %: four times slower, and it changes nothing.
+    keep_best(&mut best, &key, 2.0);
+    assert_eq!(best, [(key.clone(), 0.5)]);
+    keep_best(&mut best, &key, 0.4);
+    assert_eq!(best, [(key.clone(), 0.4)]);
+    let other: SpeedKey = ("m.bin".to_owned(), None);
+    keep_best(&mut best, &other, 3.0);
+    assert_eq!(best.len(), 2);
+}
+
+#[test]
+fn the_compact_file_a_load_took_is_found_in_the_registry() {
+    let turbo = models::find("turbo");
+    assert_eq!(twin_loaded(true, turbo), Some("turbo-compact"));
+    assert_eq!(twin_loaded(false, turbo), None);
+    // A custom model, and a compact file itself, have none.
+    assert_eq!(twin_loaded(true, None), None);
+    assert_eq!(twin_loaded(true, models::find("turbo-compact")), None);
+}
+
+#[test]
+fn deleting_the_compact_file_in_use_unloads_it_and_tells_the_machine() {
+    let (r, s) = (rig("twindelete"), Script::new());
+    let (mut w, inbox) = worker(&s, &r);
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    w.handle(WhisperCmd::Preload);
+    assert!(w.loaded.is_some());
+    w.twin = Some("turbo-compact");
+    let _ = w.delete_model("turbo-compact");
+    assert!(w.loaded.is_none(), "the file in use is freed first");
+    let dropped = inbox
+        .try_iter()
+        .any(|m| matches!(m, Inbox::Event(Event::ModelDropped)));
+    assert!(dropped, "the machine still counted a model loaded");
 }
 
 #[test]
@@ -1795,6 +1860,7 @@ fn the_compact_file_the_child_loaded_is_what_the_speeds_are_kept_under() {
     w.handle(WhisperCmd::Preload);
     // A custom model has no compact twin in the registry: nothing to record.
     assert_eq!(w.twin, None);
+    // Its speeds are kept under the configured file until a compact one is what was loaded.
     let configured = w.loaded_for.as_ref().unwrap().file.clone();
     assert_eq!(
         w.speed_key(),

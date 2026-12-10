@@ -34,9 +34,8 @@ use oxi_core::audio::SAMPLE_RATE;
 use oxi_core::config::{Advanced, Audio};
 use oxi_core::device::{Device, DeviceChoice};
 use oxi_core::machine::EngineWarning;
-use oxi_core::placement;
 use oxi_core::types::{Language, Millis};
-use oxi_platform::video_memory::{self, BudgetWatch};
+use oxi_platform::video_memory::BudgetWatch;
 
 use crate::{
     Cancel, Engine, Error, LoadInfo, Placing, Segment, Transcript, Word, list_devices, placing,
@@ -507,6 +506,22 @@ pub enum Reply {
         budget_mib: u32,
         need_mib: u32,
     },
+    /// Unasked, once, while a model runs off its card for lack of graphics memory (on the
+    /// processor, or as its compact file): the card has room for the full model again (free and
+    /// need, in MiB), enough above what a load takes that it will not flap.
+    MemoryRoom {
+        free_mib: u32,
+        need_mib: u32,
+    },
+}
+
+/// What the child tells a [`Client`]'s hook without being asked (in MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    /// The OS cut the budget below what the loaded model needs.
+    Low { budget_mib: u32, need_mib: u32 },
+    /// The card has room for the full model that now runs elsewhere.
+    Room { free_mib: u32, need_mib: u32 },
 }
 
 const LOADED: u8 = 1;
@@ -515,6 +530,7 @@ const TRANSCRIPT: u8 = 3;
 const FAILED: u8 = 4;
 const DEVICES: u8 = 5;
 const MEMORY_LOW: u8 = 6;
+const MEMORY_ROOM: u8 = 7;
 
 impl Reply {
     fn failed(e: &Error) -> Self {
@@ -553,6 +569,11 @@ impl Reply {
             } => {
                 out.push(MEMORY_LOW);
                 out.extend_from_slice(&budget_mib.to_le_bytes());
+                out.extend_from_slice(&need_mib.to_le_bytes());
+            }
+            Self::MemoryRoom { free_mib, need_mib } => {
+                out.push(MEMORY_ROOM);
+                out.extend_from_slice(&free_mib.to_le_bytes());
                 out.extend_from_slice(&need_mib.to_le_bytes());
             }
             Self::Progress(percent) => out.extend([PROGRESS, *percent]),
@@ -610,6 +631,10 @@ impl Reply {
             }
             MEMORY_LOW => Self::MemoryLow {
                 budget_mib: c.u32()?,
+                need_mib: c.u32()?,
+            },
+            MEMORY_ROOM => Self::MemoryRoom {
+                free_mib: c.u32()?,
                 need_mib: c.u32()?,
             },
             PROGRESS => Self::Progress(c.u8()?),
@@ -685,7 +710,7 @@ pub fn child_main(list: bool) -> i32 {
 /// of the daemon's input.
 enum Inbound {
     Request(Request<'static>),
-    MemoryLow { budget: u64, need: u64 },
+    Alarm(placing::Alarm),
     End,
 }
 
@@ -701,15 +726,10 @@ fn load_request(
     match placing::load(path, choice, adv, placing) {
         Ok(placed) => {
             let info = placed.engine.info().clone();
-            let wait = placed.watch.and_then(|(adapter, need)| {
+            let wait = placed.watch.and_then(|spec| {
                 let alarm = alarm.clone();
-                video_memory::watch(&adapter, move |now| {
-                    if placement::budget_too_low(need, now.budget) {
-                        let _ = alarm.send(Inbound::MemoryLow {
-                            budget: now.budget,
-                            need,
-                        });
-                    }
+                placing::start_watch(spec, move |a| {
+                    let _ = alarm.send(Inbound::Alarm(a));
                 })
             });
             (Some(placed.engine), wait, Reply::Loaded(info))
@@ -757,17 +777,19 @@ fn serve(
     for inbound in requests {
         let request = match inbound {
             Inbound::Request(request) => request,
-            Inbound::MemoryLow { budget, need } => {
+            Inbound::Alarm(alarm) => {
                 // Between jobs only: a run in hand is answered first.
-                let (budget_mib, need_mib) = (mib(budget), mib(need));
-                write_frame(
-                    &mut output,
-                    &Reply::MemoryLow {
-                        budget_mib,
-                        need_mib,
-                    }
-                    .to_bytes(),
-                )?;
+                let reply = match alarm {
+                    placing::Alarm::Low { budget, need } => Reply::MemoryLow {
+                        budget_mib: mib(budget),
+                        need_mib: mib(need),
+                    },
+                    placing::Alarm::Room { free, need } => Reply::MemoryRoom {
+                        free_mib: mib(free),
+                        need_mib: mib(need),
+                    },
+                };
+                write_frame(&mut output, &reply.to_bytes())?;
                 continue;
             }
             Inbound::End => break,
@@ -863,16 +885,16 @@ fn trim_memory(_on_gpu: bool) {}
 
 // ---- the daemon's side ----
 
-/// Called on the reader thread of a [`Client`] when the child says the OS cut the graphics memory
-/// budget below what its model needs: the budget and the need, in MiB. It must not block.
-pub type MemoryLowHook = Box<dyn Fn(u32, u32) + Send>;
+/// Called on the reader thread of a [`Client`] when the child, unasked, reports the graphics memory
+/// changing for its model (see [`Memory`]). It must not block.
+pub type MemoryHook = Box<dyn Fn(Memory) + Send>;
 
 /// Reads replies of `out` on a thread of its own; the last item is the error that ended it. A
-/// `MemoryLow` goes to `on_low` and no further: no request waits for it, and the thread is the one
+/// `MemoryLow` goes to `on_memory` and no further: no request waits for it, and the thread is the one
 /// that is blocked on the pipe while the model is idle.
 fn read_replies(
     out: impl Read + Send + 'static,
-    on_low: Option<MemoryLowHook>,
+    on_memory: Option<MemoryHook>,
 ) -> Result<Receiver<io::Result<Reply>>, Error> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -885,13 +907,22 @@ fn read_replies(
                     Ok(None) => Err(ended()),
                     Err(e) => Err(e),
                 };
-                if let Ok(Reply::MemoryLow {
-                    budget_mib,
-                    need_mib,
-                }) = reply
-                {
-                    if let Some(hook) = &on_low {
-                        hook(budget_mib, need_mib);
+                let told = match reply {
+                    Ok(Reply::MemoryLow {
+                        budget_mib,
+                        need_mib,
+                    }) => Some(Memory::Low {
+                        budget_mib,
+                        need_mib,
+                    }),
+                    Ok(Reply::MemoryRoom { free_mib, need_mib }) => {
+                        Some(Memory::Room { free_mib, need_mib })
+                    }
+                    _ => None,
+                };
+                if let Some(told) = told {
+                    if let Some(hook) = &on_memory {
+                        hook(told);
                     }
                     continue;
                 }
@@ -982,10 +1013,10 @@ impl Client {
         choice: &DeviceChoice,
         adv: &Advanced,
         placing: Option<Placing>,
-        on_low: Option<MemoryLowHook>,
+        on_memory: Option<MemoryHook>,
     ) -> Result<Self, Error> {
         let wait = load_wait(path);
-        Self::load_within(child, path, choice, adv, (placing, on_low), wait, None)
+        Self::load_within(child, path, choice, adv, (placing, on_memory), wait, None)
     }
 
     /// [`Client::load`] with the waits spelled out: `load_wait` for the answer to the load, then
@@ -996,7 +1027,7 @@ impl Client {
         path: &Path,
         choice: &DeviceChoice,
         adv: &Advanced,
-        (placing, on_low): (Option<Placing>, Option<MemoryLowHook>),
+        (placing, on_memory): (Option<Placing>, Option<MemoryHook>),
         load_wait: Duration,
         stop_wait: Option<Duration>,
     ) -> Result<Self, Error> {
@@ -1004,7 +1035,7 @@ impl Client {
             let _ = child.kill();
             return Err(Error::Worker("no pipes to the worker".into()));
         };
-        let replies = read_replies(out, on_low);
+        let replies = read_replies(out, on_memory);
         // Built before the first send, so every way out below drops (and so ends) the child.
         let mut client = Self {
             child,

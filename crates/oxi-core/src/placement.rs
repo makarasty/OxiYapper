@@ -64,22 +64,43 @@ pub const fn budget_too_low(need: u64, budget: u64) -> bool {
     budget < need.saturating_add(MARGIN)
 }
 
-/// The OS adapter that is ggml's card `description`: the same name (case aside), else the only
-/// adapter there is. Two adapters and no name match is `None`: no figure rather than one read
-/// off the wrong card (same rule as `models::graphics_memory`).
+/// More than the budget the model needs and its margin, before a model that runs off its card for
+/// lack of memory is asked to come back: a card that just fits would fill again with the next
+/// allocation of the program that freed it.
+const ROOM_EXTRA: u64 = 512 * MIB;
+
+/// Whether the card has room for a model of `need` bytes that now runs elsewhere, with the margin
+/// of [`fits`] and [`ROOM_EXTRA`] on top, so a reload does not flap.
+#[must_use]
+pub const fn room_is_back(need: u64, memory: VideoMemory) -> bool {
+    memory.free() >= need.saturating_add(MARGIN).saturating_add(ROOM_EXTRA)
+}
+
+/// The OS adapter that is ggml's card `description`, the `nth` of those with that name (case
+/// aside; ggml and DXGI list equal cards in the same relative order, and neither gives the other's
+/// id), else the only adapter there is. Two adapters and no name match is `None`: no figure rather
+/// than one read off the wrong card (same rule as `models::graphics_memory`).
 #[must_use]
 pub fn adapter_for<'a, T>(
     description: &str,
+    nth: usize,
     adapters: &'a [(String, T)],
 ) -> Option<&'a (String, T)> {
     let name = description.trim();
     adapters
         .iter()
-        .find(|(n, _)| !name.is_empty() && n.trim().eq_ignore_ascii_case(name))
+        .filter(|(n, _)| !name.is_empty() && n.trim().eq_ignore_ascii_case(name))
+        .nth(nth)
         .or(match adapters {
             [only] => Some(only),
             _ => None,
         })
+}
+
+/// The card Auto would use if it had room: the first of its candidates (see [`place`]).
+#[must_use]
+pub fn home(gpus: &[Gpu<'_>]) -> Option<usize> {
+    order(gpus).first().copied()
 }
 
 /// One graphics card and what is known of it now.
@@ -543,12 +564,59 @@ mod tests {
             ("NVIDIA GeForce RTX 4070 SUPER".to_owned(), 1),
             ("AMD Radeon(TM) Graphics".to_owned(), 2),
         ];
-        let found = |d: &str, list: &[(String, i32)]| adapter_for(d, list).map(|(_, v)| *v);
-        assert_eq!(found(" nvidia geforce rtx 4070 super", &two), Some(1));
-        assert_eq!(found("Vulkan0", &two), None);
-        assert_eq!(found("", &two), None);
-        assert_eq!(found("Vulkan0", &two[..1]), Some(1));
-        assert_eq!(found("Vulkan0", &[]), None);
+        let found = |d: &str, nth: usize, list: &[(String, i32)]| {
+            adapter_for(d, nth, list).map(|(_, v)| *v)
+        };
+        assert_eq!(found(" nvidia geforce rtx 4070 super", 0, &two), Some(1));
+        assert_eq!(found("Vulkan0", 0, &two), None);
+        assert_eq!(found("", 0, &two), None);
+        assert_eq!(found("Vulkan0", 0, &two[..1]), Some(1));
+        assert_eq!(found("Vulkan0", 0, &[]), None);
+        // Two cards of one name: the second of ggml's is the second of DXGI's.
+        let twins = [
+            ("NVIDIA GeForce RTX 4070 SUPER".to_owned(), 1),
+            ("NVIDIA GeForce RTX 4070 SUPER".to_owned(), 2),
+        ];
+        assert_eq!(found("NVIDIA GeForce RTX 4070 SUPER", 0, &twins), Some(1));
+        assert_eq!(found("NVIDIA GeForce RTX 4070 SUPER", 1, &twins), Some(2));
+        assert_eq!(found("NVIDIA GeForce RTX 4070 SUPER", 2, &twins), None);
+    }
+
+    #[test]
+    fn a_model_off_its_card_is_asked_back_only_with_room_to_spare() {
+        let need = gpu_need(TURBO);
+        let with = |free| VideoMemory {
+            budget: 11 * GIB,
+            used: 0,
+            adapter_free: Some(free),
+        };
+        // Enough to load (need + margin) is not enough to come back: it would flap.
+        assert!(fits(need, with(need + MARGIN)));
+        assert!(!room_is_back(need, with(need + MARGIN)));
+        assert!(room_is_back(need, with(need + MARGIN + ROOM_EXTRA)));
+        assert!(!room_is_back(need, with(need + MARGIN + ROOM_EXTRA - 1)));
+        // The OS's own cut counts too.
+        let cut = VideoMemory {
+            budget: GIB,
+            ..with(11 * GIB)
+        };
+        assert!(!room_is_back(need, cut));
+    }
+
+    #[test]
+    fn the_home_card_is_the_first_discrete_one() {
+        let devices = [dev("Vulkan0", true), dev("Vulkan1", false)];
+        let gpus: Vec<Gpu<'_>> = devices
+            .iter()
+            .map(|device| Gpu {
+                device,
+                memory: None,
+                speed: None,
+            })
+            .collect();
+        assert_eq!(home(&gpus), Some(1));
+        assert_eq!(home(&gpus[..1]), Some(0));
+        assert_eq!(home(&[]), None);
     }
 
     #[test]

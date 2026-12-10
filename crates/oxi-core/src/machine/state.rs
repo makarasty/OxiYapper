@@ -148,6 +148,12 @@ pub struct State {
     idle_unload_at: Option<Millis>,
     /// Sleep asked for an unload; done as soon as nothing is in flight.
     unload_when_idle: bool,
+    /// The OS changed the graphics memory so that the model should be placed again (the budget
+    /// fell below its need, or room came back for the full model it runs without): freed at the next
+    /// idle. A flag of its own: a new recording clears `unload_when_idle`, and the word of the OS
+    /// must outlive the recording it came during. Kept through a load too, since its alarm can
+    /// reach the machine before the answer to that load does.
+    replace_when_idle: bool,
     /// The settings the loading or loaded model was asked for; `None` when there is none.
     /// A load answer for other settings than `cfg.model` is stale.
     model_for: Option<ModelIdentity>,
@@ -184,6 +190,7 @@ impl State {
             notice: None,
             idle_unload_at: None,
             unload_when_idle: false,
+            replace_when_idle: false,
             model_for: None,
             shown: OverlayState::Hidden,
             mic_fallback_noted: false,
@@ -356,7 +363,7 @@ impl State {
                 self.model_for = Some(self.cfg.model.clone());
             }
             Event::ModelDropped => self.model_dropped(&mut fx),
-            Event::GraphicsMemoryLow => self.memory_low(),
+            Event::GraphicsMemoryLow | Event::GraphicsMemoryRoom => self.memory_changed(),
             Event::ModelFailed(_) if self.stale_load() => {
                 // A model no longer selected failed: nothing to tell, the new one may load.
                 self.model = ModelStatus::Unloaded;
@@ -788,6 +795,8 @@ impl State {
     }
 
     fn preload(&mut self, fx: &mut Effects) {
+        // A word about the model that went is no word about this one.
+        self.replace_when_idle = false;
         self.model = ModelStatus::Loading;
         self.model_for = Some(self.cfg.model.clone());
         fx.push(Effect::Preload);
@@ -799,6 +808,7 @@ impl State {
         if self.model == ModelStatus::Loaded {
             self.model = ModelStatus::Unloaded;
             self.model_for = None;
+            self.replace_when_idle = false;
             self.preload_for_recording(fx);
         }
     }
@@ -934,9 +944,10 @@ impl State {
         }
     }
 
-    /// The OS cut the graphics memory budget: free the model once idle, if one is loaded.
-    fn memory_low(&mut self) {
-        self.unload_when_idle |= self.model == ModelStatus::Loaded;
+    /// The OS changed the graphics memory (cut below the model's need, or room back for the full
+    /// one): free the model once idle, if one is loaded or on its way.
+    fn memory_changed(&mut self) {
+        self.replace_when_idle |= matches!(self.model, ModelStatus::Loaded | ModelStatus::Loading);
     }
 
     fn unloadable(&self) -> bool {
@@ -948,6 +959,7 @@ impl State {
         self.model_for = None;
         self.idle_unload_at = None;
         self.unload_when_idle = false;
+        self.replace_when_idle = false;
         fx.push(Effect::Unload);
     }
 
@@ -1011,11 +1023,14 @@ impl State {
                     _ => {}
                 }
             }
-            if self.unload_when_idle && self.model != ModelStatus::Loading {
+            if (self.unload_when_idle || self.replace_when_idle)
+                && self.model != ModelStatus::Loading
+            {
                 if self.model == ModelStatus::Loaded {
                     self.unload(fx);
                 }
                 self.unload_when_idle = false;
+                self.replace_when_idle = false;
             } else if self.unloadable() && self.cfg.unload_immediately {
                 self.unload(fx);
             } else if self.unloadable()

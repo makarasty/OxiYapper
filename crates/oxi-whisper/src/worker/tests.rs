@@ -20,16 +20,32 @@ fn a_memory_low_reaches_the_hook_and_no_request_sees_it() {
         budget_mib: 900,
         need_mib: 2371,
     };
+    let room = Reply::MemoryRoom {
+        free_mib: 6000,
+        need_mib: 2371,
+    };
     write_frame(&mut wire, &low.to_bytes()).unwrap();
     write_frame(&mut wire, &Reply::Progress(5).to_bytes()).unwrap();
+    write_frame(&mut wire, &room.to_bytes()).unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    let hook: MemoryLowHook =
-        Box::new(move |budget, need| sink.lock().unwrap().push((budget, need)));
+    let hook: MemoryHook = Box::new(move |told| sink.lock().unwrap().push(told));
     let rx = read_replies(Cursor::new(wire), Some(hook)).unwrap();
     assert_eq!(rx.recv().unwrap().unwrap(), Reply::Progress(5));
     assert!(rx.recv().unwrap().is_err(), "then the pipe ends");
-    assert_eq!(*seen.lock().unwrap(), [(900, 2371)]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            Memory::Low {
+                budget_mib: 900,
+                need_mib: 2371
+            },
+            Memory::Room {
+                free_mib: 6000,
+                need_mib: 2371
+            }
+        ]
+    );
 }
 
 #[test]
@@ -135,6 +151,10 @@ fn every_reply_round_trips() {
         }),
         Reply::MemoryLow {
             budget_mib: 1024,
+            need_mib: 2371,
+        },
+        Reply::MemoryRoom {
+            free_mib: 6000,
             need_mib: 2371,
         },
         Reply::Progress(100),
