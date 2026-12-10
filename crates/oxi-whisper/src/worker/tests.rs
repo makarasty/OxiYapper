@@ -472,13 +472,28 @@ mod hung {
         let samples = vec![0.0; 1 << 20];
         let started = Instant::now();
         let out = client.transcribe(&samples, Language::EN, "", &mut |_| {}, None);
-        assert!(
-            matches!(&out, Err(Error::Worker(m)) if m.contains("stopped reading")),
-            "{out:?}"
-        );
+        assert!(matches!(out, Err(Error::Stalled)), "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(20));
         assert!(!client.is_alive());
         assert!(!running(pid), "the child that stopped reading is killed");
+    }
+
+    /// A cancel does not wait out the whole stall limit, and it is a cancel, not a failure that the
+    /// daemon would answer with a new child and the same job.
+    #[test]
+    fn a_cancel_during_a_stalled_frame_write_kills_the_child_and_cancels_the_run() {
+        let child = stand_in(&loaded_frame());
+        let pid = child.id();
+        let mut client = load_stand_in(child);
+        client.write_wait = Duration::from_secs(300);
+        let samples = vec![0.0; 1 << 20];
+        let started = Instant::now();
+        let stop = || true;
+        let out = client.transcribe(&samples, Language::EN, "", &mut |_| {}, Some(&stop));
+        assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(!client.is_alive());
+        assert!(!running(pid), "the child is killed");
     }
 
     /// A child that answers the load and then exits.

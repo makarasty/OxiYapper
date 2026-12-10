@@ -70,6 +70,43 @@ const LOAD_WAIT_PER_GIB: Duration = Duration::from_secs(20);
 /// is suspended by a debugger or a tool, or hung): it is killed. A child that reads at all, even
 /// slowly, keeps resetting the wait.
 const WRITE_STALL: Duration = Duration::from_secs(30);
+/// The same wait once the run is cancelled: a person is waiting for the cancel, and a child that
+/// takes no byte for this long is not going to read the rest of a frame it is about to be told to
+/// drop.
+const CANCEL_WRITE_WAIT: Duration = Duration::from_secs(2);
+
+/// The calling thread's id, for [`unblock`] (0 where there is none).
+#[cfg(windows)]
+fn thread_id() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn thread_id() -> u32 {
+    0
+}
+
+/// Ends the blocking pipe write the thread `id` may be in. A killed child closes its end of the
+/// pipe, which ends the write; this covers a read end another process still holds.
+#[cfg(windows)]
+fn unblock(id: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_TERMINATE};
+    // SAFETY: the handle is opened here and closed here; a thread that is not in a synchronous
+    // call is left alone, and one that is gone makes `OpenThread` fail.
+    unsafe {
+        let thread = OpenThread(THREAD_TERMINATE, 0, id);
+        if !thread.is_null() {
+            CancelSynchronousIo(thread);
+            CloseHandle(thread);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn unblock(_: u32) {}
 
 /// A writer that counts what went into `inner`, so a watcher can tell a slow pipe from a stopped one.
 struct Counted<'a, W> {
@@ -909,16 +946,21 @@ impl Client {
     }
 
     /// [`Client::send`] for a Transcribe, whose frame can fill the pipe: a write to a child that
-    /// stopped reading blocks and cannot see a cancel, so it runs on a helper thread and the child
-    /// is killed (which breaks the pipe and ends the write) after [`Client::write_wait`] with no byte taken.
-    fn send_run(&mut self, request: &Request<'_>) -> Result<(), Error> {
+    /// stopped reading blocks and cannot see a cancel, so it runs on a helper thread. The child is
+    /// killed (which breaks the pipe and ends the write) after [`Client::write_wait`] with no byte
+    /// taken ([`Error::Stalled`]), or after [`CANCEL_WRITE_WAIT`] of that once `cancel` is true
+    /// ([`Error::Cancelled`]): a healthy child that is still reading is left to finish.
+    fn send_run(&mut self, request: &Request<'_>, cancel: Option<&Cancel>) -> Result<(), Error> {
         let input = self.input.as_mut().ok_or_else(|| worker_error(&ended()))?;
         let (child, wait) = (&mut self.child, self.write_wait);
         let sent = AtomicUsize::new(0);
+        // The writer thread's id, for `unblock`.
+        let writer = AtomicU32::new(0);
         thread::scope(|scope| {
             let (done, result) = mpsc::channel();
-            let sent = &sent;
+            let (sent, writer) = (&sent, &writer);
             scope.spawn(move || {
+                writer.store(thread_id(), Ordering::Relaxed);
                 let mut out = Counted {
                     inner: input,
                     bytes: sent,
@@ -926,7 +968,7 @@ impl Client {
                 let _ = done.send(request.write_to(&mut out));
             });
             let (mut seen, mut since) = (0, Instant::now());
-            loop {
+            let verdict = loop {
                 match result.recv_timeout(POLL) {
                     Ok(written) => return written.map_err(|e| worker_error(&e)),
                     Err(RecvTimeoutError::Disconnected) => return Err(worker_error(&ended())),
@@ -935,13 +977,29 @@ impl Client {
                 let now = sent.load(Ordering::Relaxed);
                 if now != seen {
                     (seen, since) = (now, Instant::now());
-                } else if since.elapsed() > wait {
-                    let _ = child.kill();
-                    return Err(Error::Worker(
-                        "the speech engine stopped reading its input".into(),
-                    ));
                 }
+                let stopped = cancel.is_some_and(|c| c());
+                if since.elapsed()
+                    > if stopped {
+                        wait.min(CANCEL_WRITE_WAIT)
+                    } else {
+                        wait
+                    }
+                {
+                    break if stopped {
+                        Error::Cancelled
+                    } else {
+                        Error::Stalled
+                    };
+                }
+            };
+            let _ = child.kill();
+            // The scope waits for the writer: a read end some other process still holds would keep
+            // it blocked after the kill, so its I/O is cancelled until it returns.
+            while matches!(result.recv_timeout(POLL), Err(RecvTimeoutError::Timeout)) {
+                unblock(writer.load(Ordering::Relaxed));
             }
+            Err(verdict)
         })
     }
 
@@ -982,12 +1040,15 @@ impl Client {
         }
         self.last_run = self.last_run.wrapping_add(1).max(1);
         let id = self.last_run;
-        self.send_run(&Request::Transcribe {
-            id,
-            language,
-            prompt: prompt.to_owned(),
-            samples: Cow::Borrowed(samples),
-        })
+        self.send_run(
+            &Request::Transcribe {
+                id,
+                language,
+                prompt: prompt.to_owned(),
+                samples: Cow::Borrowed(samples),
+            },
+            cancel,
+        )
         .map_err(|e| self.lost(e))?;
         let stopped = || cancel.is_some_and(|c| c());
         let mut asked: Option<Instant> = None;
