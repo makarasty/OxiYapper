@@ -458,6 +458,10 @@ impl Reply {
                         out.push(2);
                         put_str(&mut out, name);
                     }
+                    Some(EngineWarning::AutoPlaced { reason }) => {
+                        out.push(3);
+                        put_str(&mut out, reason);
+                    }
                 }
             }
             Self::Progress(percent) => out.extend([PROGRESS, *percent]),
@@ -504,6 +508,7 @@ impl Reply {
                     0 => None,
                     1 => Some(EngineWarning::CpuFallback { reason: c.str()? }),
                     2 => Some(EngineWarning::GpuNotFound { name: c.str()? }),
+                    3 => Some(EngineWarning::AutoPlaced { reason: c.str()? }),
                     _ => return Err(invalid("unknown warning")),
                 };
                 Self::Loaded(LoadInfo { device, warning })

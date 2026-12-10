@@ -4,6 +4,7 @@
 //! (Unload, then Preload); a `Config` alone never unloads or reloads. Dictated text and audio
 //! never reach a log: only lengths, kinds and model names do.
 
+use std::any::Any;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use oxi_core::audio::{self, AudioError};
 use oxi_core::config::{Advanced, Audio, Config, PasteMode};
-use oxi_core::device::DeviceChoice;
+use oxi_core::device::{Device, DeviceChoice};
 use oxi_core::history::HistoryId;
 use oxi_core::ipc::{
     DeleteResult, Push, TestFailure, TestOutcome, Words, WordsFailure, WordsResult,
@@ -21,9 +22,10 @@ use oxi_core::machine::{
     EngineWarning, Event, JobId, MachineConfig, ModelFailure, ModelIdentity, Phase, PhaseCell,
 };
 use oxi_core::models;
-use oxi_core::overlay::{learn, learn_first, transcribe_est};
+use oxi_core::overlay::{learn, learn_first, realtime_factor, transcribe_est};
 use oxi_core::paste::Profile;
 use oxi_core::paths::Layout;
+use oxi_core::placement::{self, Gpu, Input, VideoMemory};
 use oxi_core::strings;
 use oxi_core::text::{Outcome, TextOptions};
 use oxi_core::tuning::{self, SettingsSet};
@@ -34,9 +36,71 @@ use oxi_whisper::{Cancel, LoadInfo, Transcript};
 use super::cmd::{Inbox, TestJob, WhisperCmd};
 use super::io;
 use super::ipc::{Origin, Pushes};
-use crate::pipeline::{self, TextAssets};
+use crate::pipeline::{self, ResolvedModel, TextAssets};
 
 mod child;
+
+/// The graphics cards ggml lists and what the OS offers on each (`None`: it did not say), for
+/// "Run on: Auto".
+struct Sense {
+    gpus: Vec<Device>,
+    memory: Vec<Option<VideoMemory>>,
+}
+
+/// Reads [`Sense`] now: the kept device list (a child scans once) and one budget query per
+/// adapter. Empty `gpus` leaves the choice to the child, as before the rule.
+fn sense_hardware() -> Sense {
+    let gpus = list_devices();
+    let budgets = oxi_platform::video_memory::budgets();
+    let memory = gpus
+        .iter()
+        .map(|d| placement::adapter_for(&d.description, &budgets).map(|(_, m)| *m))
+        .collect();
+    Sense { gpus, memory }
+}
+
+/// Starts the wait for the OS to cut the budget of the adapter `description` below what a
+/// loaded model of `need` bytes takes; the reason is logged here and the machine frees the model
+/// once idle. Dropping the answer ends the wait.
+fn watch_hardware(description: &str, need: u64, inbox: Sender<Inbox>) -> Option<Box<dyn Any>> {
+    let budgets = oxi_platform::video_memory::budgets();
+    let (name, _) = placement::adapter_for(description, &budgets)?;
+    let watch = oxi_platform::video_memory::watch(name, move |now| {
+        if placement::budget_too_low(need, now.budget) {
+            tracing::warn!(
+                "graphics memory budget fell to {} MiB, the model needs {} MiB: freeing it",
+                now.budget >> 20,
+                need >> 20
+            );
+            let _ = inbox.send(Inbox::Event(Event::GraphicsMemoryLow));
+        }
+    })?;
+    Some(Box::new(watch))
+}
+
+/// What a test worker senses: nothing, so a request for Auto reaches the load as it is.
+fn sense_nothing() -> Sense {
+    Sense {
+        gpus: Vec::new(),
+        memory: Vec::new(),
+    }
+}
+
+fn watch_nothing(_: &str, _: u64, _: Sender<Inbox>) -> Option<Box<dyn Any>> {
+    None
+}
+
+/// What "Run on: Auto" decided for one load.
+struct Placed {
+    choice: DeviceChoice,
+    /// The compact file to load in place of the configured model.
+    twin: Option<ResolvedModel>,
+    /// Said in the log and the status when Auto did not take the usual card.
+    note: Option<String>,
+    /// The card and the memory the loaded model needs, when the OS says what the card offers:
+    /// what the budget wait watches.
+    watch: Option<(String, u64)>,
+}
 
 /// A dictation of at least this long (ms) with fewer characters per second than [`SPARSE_CPS`]
 /// logs a warning: whisper may have dropped most of it (counts only).
@@ -181,6 +245,8 @@ pub fn spawn(
                     Ok(Client::load(child, path, choice, adv)?)
                 };
             let mut worker = Worker::new(load, inbox, layout, phase);
+            worker.sense = sense_hardware;
+            worker.watch = watch_hardware;
             while let Some(cmd) = worker.next_cmd(&rx) {
                 worker.handle(cmd);
             }
@@ -231,6 +297,16 @@ struct Worker<R, L> {
     /// App or language models that failed to load since the last `Config`: the main model
     /// stands in without trying them again at every dictation (d04-fix 1).
     failed: Vec<String>,
+    /// Reads the cards and their memory for Auto; the daemon's is [`sense_hardware`].
+    sense: fn() -> Sense,
+    /// Starts the budget wait; the daemon's is [`watch_hardware`].
+    watch: fn(&str, u64, Sender<Inbox>) -> Option<Box<dyn Any>>,
+    /// The wait for a budget drop while an Auto-placed model sits on a card; it ends with the
+    /// model (`handle`), so with none loaded there is no thread.
+    budget_watch: Option<Box<dyn Any>>,
+    /// Registry id of the compact file `loaded` was made from when Auto took it in place of the
+    /// configured model; its speeds are the compact file's own.
+    twin: Option<&'static str>,
 }
 
 /// Which of the user's text files a dictation uses; a test uses both.
@@ -270,6 +346,10 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             next_model: None,
             uses: Uses::ALL,
             failed: Vec::new(),
+            sense: sense_nothing,
+            watch: watch_nothing,
+            budget_watch: None,
+            twin: None,
         }
     }
 
@@ -304,6 +384,9 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         );
         let held = self.holds_dictation_model();
         self.run_cmd(cmd);
+        if self.loaded.is_none() {
+            self.budget_watch = None;
+        }
         if held && !ordered && !self.holds_dictation_model() {
             let _ = self.inbox.send(Inbox::Event(Event::ModelDropped));
         }
@@ -738,17 +821,25 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         let model = pipeline::resolve_model(&self.cfg.model, &models_dir)?;
         pipeline::verify_stamped(&model, &models_dir)?;
         let mut reason = gpu_failed.or_else(|| self.cpu_reason.clone());
-        let choice = if reason.is_some() {
-            DeviceChoice::Cpu
-        } else {
-            self.cfg.model.gpu.clone()
+        // A pinned CPU after a failure, and a named device, are never second-guessed.
+        let placed = (reason.is_none() && self.cfg.model.gpu == DeviceChoice::Auto)
+            .then(|| self.place(&model, &models_dir))
+            .flatten();
+        let choice = match (&reason, &placed) {
+            (Some(_), _) => DeviceChoice::Cpu,
+            (None, Some(p)) => p.choice.clone(),
+            (None, None) => self.cfg.model.gpu.clone(),
         };
+        let twin = placed.as_ref().and_then(|p| p.twin.as_ref());
         let adv = self.cfg.model.advanced.clone();
-        let engine = match (self.load)(&model.path, &choice, &adv) {
+        let mut loaded_twin = twin.and_then(|t| t.entry).map(|e| e.id);
+        let engine = match (self.load)(twin.map_or(&model.path, |t| &t.path), &choice, &adv) {
             Ok(engine) => engine,
             Err(e) if choice != DeviceChoice::Cpu && !start_failed(&e) => {
                 tracing::warn!("model load on the GPU failed ({e:#}), retrying on CPU");
                 reason = Some(e.to_string());
+                // The processor runs the model the person chose, not its compact file.
+                loaded_twin = None;
                 (self.load)(&model.path, &DeviceChoice::Cpu, &adv).map_err(|e| {
                     tracing::warn!("model load on CPU failed: {e:#}");
                     load_failure(&e)
@@ -768,11 +859,17 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         {
             reason = Some(why.clone());
         }
+        let on_gpu = info.device.is_some();
         let warning = match &reason {
             Some(why) => Some(EngineWarning::CpuFallback {
                 reason: why.clone(),
             }),
-            None => info.warning.clone(),
+            None => info.warning.clone().or_else(|| {
+                // Not a failure: Auto chose the processor or the compact file, and says why. The
+                // next load decides again, so it pins nothing (`cpu_reason` stays empty).
+                let note = placed.as_ref()?.note.clone()?;
+                Some(EngineWarning::AutoPlaced { reason: note })
+            }),
         };
         if let Some(w) = &warning {
             tracing::warn!("{}", strings::engine_warning(w));
@@ -784,7 +881,100 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         self.cpu_reason = reason;
         self.loaded = Some(engine);
         self.loaded_for = Some(self.identity());
+        self.twin = loaded_twin;
+        self.budget_watch = None;
+        if on_gpu
+            && !self.quiet
+            && let Some((card, need)) = placed.as_ref().and_then(|p| p.watch.clone())
+        {
+            self.budget_watch = (self.watch)(&card, need, self.inbox.clone());
+        }
         Ok(warning)
+    }
+
+    /// "Run on: Auto" for this load: the card with room (or the processor, or the compact file on a
+    /// card), by `placement::place`. `None` leaves the choice to the child: no card is listed, or
+    /// the model file cannot be measured.
+    fn place(&self, model: &ResolvedModel, models_dir: &Path) -> Option<Placed> {
+        let sense = (self.sense)();
+        if sense.gpus.is_empty() {
+            return None;
+        }
+        let size = std::fs::metadata(&model.path).ok()?.len();
+        let twin = model
+            .entry
+            .and_then(|e| models::compact_of(e.id))
+            .filter(|e| {
+                matches!(
+                    models::status(e, models_dir),
+                    models::ModelStatus::Ready | models::ModelStatus::NeedsHash
+                )
+            });
+        let file = self.identity().file;
+        let gpus: Vec<Gpu<'_>> = sense
+            .gpus
+            .iter()
+            .zip(&sense.memory)
+            .map(|(device, memory)| Gpu {
+                device,
+                memory: *memory,
+                speed: self.speed_of(&file, Some(&device.name)),
+            })
+            .collect();
+        let decide = |twin_size| {
+            placement::place(&Input {
+                gpus: &gpus,
+                cpu_speed: self.speed_of(&file, None),
+                size,
+                twin_size,
+                choice: &DeviceChoice::Auto,
+            })
+        };
+        let mut put = decide(twin.map(|e| e.size));
+        let mut twin_model = None;
+        if put.twin {
+            // The compact file is hashed only now that it is the one to run.
+            let found = twin.map(|entry| ResolvedModel {
+                path: models_dir.join(entry.file_name),
+                entry: Some(entry),
+            });
+            match found.filter(|t| pipeline::verify_stamped(t, models_dir).is_ok()) {
+                Some(t) => twin_model = Some(t),
+                None => put = decide(None),
+            }
+        }
+        let on = put.device.map(|i| &sense.gpus[i]);
+        tracing::info!(
+            "Auto placement: {} ({:?})",
+            on.map_or("processor", |d| d.name.as_str()),
+            put.why
+        );
+        let loaded_size = twin_model
+            .as_ref()
+            .and_then(|t| t.entry)
+            .map_or(size, |e| e.size);
+        let watch = put.device.filter(|&i| sense.memory[i].is_some()).map(|i| {
+            (
+                sense.gpus[i].description.clone(),
+                placement::gpu_need(loaded_size),
+            )
+        });
+        Some(Placed {
+            choice: on.map_or(DeviceChoice::Cpu, |d| DeviceChoice::Named(d.name.clone())),
+            twin: twin_model,
+            note: put.note(),
+            watch,
+        })
+    }
+
+    /// Realtime factor of `file` on the device named `device` (`None` is the processor) from the
+    /// runs of this session; `None` before one finished. Kept in memory only: a speed is the
+    /// machine's state of the day (a game, a thermal limit), and no file here holds such data.
+    fn speed_of(&self, file: &str, device: Option<&str>) -> Option<f32> {
+        self.speeds
+            .iter()
+            .find(|((f, d), _)| f == file && d.as_deref() == device)
+            .map(|(_, scale)| realtime_factor(*scale))
     }
 
     fn send_backend(&self, device: String) {
@@ -1078,7 +1268,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// The speed is kept per model file and the device that RUNS it (the engine's, not the
     /// configured one): after a GPU failure the CPU timings are CPU's.
     fn speed_key(&self) -> Option<SpeedKey> {
-        let file = self.loaded_for.as_ref()?.file.clone();
+        let configured = &self.loaded_for.as_ref()?.file;
+        let file = self.twin.map_or_else(|| configured.clone(), str::to_owned);
         Some((file, self.loaded.as_ref()?.info().device.clone()))
     }
 

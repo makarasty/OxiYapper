@@ -84,6 +84,13 @@ pub fn learn_first(audio_ms: u64, took_ms: u64) -> f32 {
     (ms(took_ms) / transcribe_base_ms(audio_ms)).clamp(SCALE_RANGE.0, SCALE_RANGE.1)
 }
 
+/// Audio seconds per second of decoding for a learned `scale` (see [`learn`]), at 10 s of audio,
+/// a typical dictation. Higher is faster; the placement rule compares it across devices.
+#[must_use]
+pub fn realtime_factor(scale: f32) -> f32 {
+    10_000.0 / (transcribe_base_ms(10_000) * scale)
+}
+
 /// What typing `units` UTF-16 units takes at the fast or the safe pace.
 #[must_use]
 pub fn typing_est(units: usize, safe: bool) -> Millis {
@@ -334,6 +341,19 @@ mod tests {
 
     const FRAME: u64 = 33;
     const STEP: usize = 33;
+
+    #[test]
+    fn a_faster_scale_is_a_higher_realtime_factor() {
+        let (slow, fit, fast) = (
+            realtime_factor(2.0),
+            realtime_factor(1.0),
+            realtime_factor(0.5),
+        );
+        assert!(slow < fit && fit < fast);
+        assert!((fit * 2.0 - fast).abs() < 1e-3);
+        // 1.16 s for a 10 s clip is the fit itself: about 8.6 times realtime.
+        assert!((fit - 8.6).abs() < 0.1, "{fit}");
+    }
 
     /// A small deterministic generator: no dependency for a property test.
     struct Lcg(u64);

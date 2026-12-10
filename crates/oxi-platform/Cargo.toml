@@ -33,7 +33,9 @@ features = [
     "Win32_System_Com",              # CoInitializeEx: the clipboard calls need a COM apartment; IBindCtx, CoTaskMemFree
     "Win32_Media_Audio",             # IMMNotificationClient: a recording's endpoint unplugged or removed (capture/watch.rs)
     "Win32_Foundation",              # HANDLE, the known-folder call's token
-    "Win32_Graphics_Dxgi",           # CreateDXGIFactory1, IDXGIAdapter1::GetDesc1: graphics memory for the model recommendation (sysinfo.rs)
+    "Win32_Graphics_Dxgi",           # CreateDXGIFactory1, IDXGIAdapter1::GetDesc1: graphics memory for the model recommendation (sysinfo.rs); IDXGIAdapter3 budget (video_memory.rs)
+    "Win32_System_Threading",        # CreateEventW, WaitForMultipleObjects: the wait for a graphics-memory budget change (video_memory.rs)
+    "Win32_Security",                # SECURITY_ATTRIBUTES, which the CreateEventW binding is gated behind
     "Win32_UI_Shell",                # SHGetKnownFolderItem, IShellItem, IEnumShellItems: the Store apps of shell:AppsFolder
 ]
 

@@ -151,6 +151,10 @@ pub enum EngineWarning {
     CpuFallback { reason: String },
     /// The configured GPU is not in the device list; the automatic choice runs instead.
     GpuNotFound { name: String },
+    /// "Run on: Auto" chose the processor or a compact file for this load, not the usual graphics
+    /// card (`placement::Placement::note`); the next load decides again. Made by the daemon, and
+    /// carried over the worker pipe only so the frame table stays total.
+    AutoPlaced { reason: String },
 }
 
 /// Everything that happens, as the coordinator sees it.
@@ -206,6 +210,10 @@ pub enum Event {
     /// place, or its process died) while the machine counts it loaded: the next key-down loads
     /// it while the user speaks, not after the key-up.
     ModelDropped,
+    /// The OS cut the graphics memory this app may use below what the loaded model needs (a game
+    /// started): the model is freed once the machine is idle, and the next key-down decides where
+    /// to load it again.
+    GraphicsMemoryLow,
     ModelFailed(ModelFailure),
     /// New settings; applied when the machine is Idle (item 11).
     ConfigChanged(MachineConfig),

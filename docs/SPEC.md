@@ -131,6 +131,12 @@ Owner goal: the app may stay running all day because it costs next to nothing wh
 - Self-tuning (owner: «все настройки... должны умно рекомендоваться, сами меняться, если программа замечает какое-то странное поведение»): the app watches its own behaviour at no noticeable cost and recommends settings, and changes them itself when it sees a problem; it says what it changed. On by default, can be turned off; everything stays customisable by hand.
 - Development leaves no waste on disk: builds, scratch copies and bench outputs are cleaned up thoroughly (AGENTS.md rule 10).
 
+## Decided in round 7 (2026-12-10)
+
+Owner goal: the machine's RAM and processor are loaded and the graphics card is usually free, so dictation runs on the card; a gamer whose card is at 100 % but whose graphics memory has room still uses it; where graphics memory is short it runs on the processor; when both fit, the faster device on that machine wins.
+
+- "Run on: Auto" decides at each load from the graphics memory the OS offers the app (budget), the model's need (file size times 6/5, plus a 512 MiB margin), the compact file when it is on disk, and the speeds measured this session; a named card or the processor is honoured as chosen. When Auto picks the processor or the compact file because memory is short, the log and the Model page say so, and the next load decides again. While an Auto-placed model sits on a card and the OS cuts the budget below its need, the model is freed once the app is idle.
+
 ## OPEN
 
 - Self-tuning and the round 5 rule "anything that changes the dictated text is off by default": may self-tuning switch on a text-changing setting by itself, or only recommend it?

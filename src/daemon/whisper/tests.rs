@@ -1600,6 +1600,122 @@ fn a_test_only_model_goes_after_the_idle_limit() {
     assert!(w.loaded.is_some());
 }
 
+thread_local! {
+    /// What the fake hardware offers on its one card: the budget in bytes.
+    static BUDGET: Cell<u64> = const { Cell::new(0) };
+    /// Budget waits started (the need they watch) and ended.
+    static WATCHES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static WATCHES_ENDED: Cell<u32> = const { Cell::new(0) };
+}
+
+fn one_card() -> Sense {
+    Sense {
+        gpus: vec![Device {
+            name: "Vulkan0".into(),
+            description: "Test GPU".into(),
+            uma: false,
+        }],
+        memory: vec![Some(VideoMemory {
+            budget: BUDGET.get(),
+            used: 0,
+        })],
+    }
+}
+
+struct Wait;
+impl Drop for Wait {
+    fn drop(&mut self) {
+        WATCHES_ENDED.set(WATCHES_ENDED.get() + 1);
+    }
+}
+
+fn start_wait(_: &str, need: u64, _: Sender<Inbox>) -> Option<Box<dyn Any>> {
+    WATCHES.with_borrow_mut(|w| w.push(need));
+    Some(Box::new(Wait))
+}
+
+fn auto_worker(name: &str, budget: u64) -> (Rig, Script, TestWorker, Receiver<Inbox>) {
+    BUDGET.set(budget);
+    WATCHES.with_borrow_mut(Vec::clear);
+    WATCHES_ENDED.set(0);
+    let (r, s) = (rig(name), Script::new());
+    let (mut w, inbox) = worker(&s, &r);
+    w.sense = one_card;
+    w.watch = start_wait;
+    w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Auto)));
+    (r, s, w, inbox)
+}
+
+#[test]
+fn auto_takes_the_card_with_room_and_the_processor_without_pinning_it() {
+    let (_r, s, mut w, inbox) = auto_worker("autoroom", 8 << 30);
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls(), [DeviceChoice::Named("Vulkan0".into())]);
+    assert_eq!(
+        status_messages(&inbox).1,
+        Vec::<Option<EngineWarning>>::new()
+    );
+    assert_eq!(
+        WATCHES.with_borrow(Clone::clone).len(),
+        1,
+        "a model on the card is watched"
+    );
+
+    // A game took the memory: the machine frees the model, the next load puts it on the processor
+    // and says why.
+    BUDGET.set(100 << 20);
+    w.handle(WhisperCmd::Unload);
+    assert_eq!(WATCHES_ENDED.get(), 1, "no model, no wait");
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls()[1], DeviceChoice::Cpu);
+    let (backends, warnings) = status_messages(&inbox);
+    assert_eq!(backends.last().map(String::as_str), Some("cpu"));
+    let Some(Some(EngineWarning::AutoPlaced { reason })) = warnings.last() else {
+        panic!("{warnings:?}");
+    };
+    assert!(reason.contains("graphics memory is short"), "{reason}");
+    assert_eq!(w.cpu_reason, None, "Auto on the processor pins nothing");
+    assert_eq!(
+        WATCHES.with_borrow(Clone::clone).len(),
+        1,
+        "no wait on the processor"
+    );
+
+    // The game closed: the next load is back on the card.
+    BUDGET.set(8 << 30);
+    w.handle(WhisperCmd::Unload);
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls()[2], DeviceChoice::Named("Vulkan0".into()));
+    assert_eq!(
+        status_messages(&inbox).1.last(),
+        Some(&None),
+        "the note goes with the model it was about"
+    );
+}
+
+#[test]
+fn a_pinned_device_never_asks_the_hardware() {
+    let (r, s, mut w, _inbox) = auto_worker("autopin", 100 << 20);
+    w.handle(WhisperCmd::Config(
+        r.cfg(DeviceChoice::Named("Vulkan0".into())),
+    ));
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(s.calls(), [DeviceChoice::Named("Vulkan0".into())]);
+    assert!(WATCHES.with_borrow(Clone::clone).is_empty());
+}
+
+#[test]
+fn a_model_that_died_ends_its_budget_wait() {
+    let (_r, _s, mut w, _inbox) = auto_worker("autodied", 8 << 30);
+    w.handle(WhisperCmd::Preload);
+    assert_eq!(WATCHES_ENDED.get(), 0);
+    // Whatever emptied the place (a dead engine, a test of another model), the next command ends
+    // the wait.
+    w.loaded = None;
+    w.handle(WhisperCmd::TestDone);
+    assert_eq!(WATCHES_ENDED.get(), 1);
+}
+
 /// Real tiny model on CPU through the whole worker; skips loudly without the env vars.
 #[test]
 fn tiny_model_transcribes_jfk_through_the_worker() {

@@ -29,6 +29,7 @@ pub mod models;
 pub mod overlay;
 pub mod paste;
 pub mod paths;
+pub mod placement;
 pub mod rover;
 pub mod sounds;
 pub mod stats;

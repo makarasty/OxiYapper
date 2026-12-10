@@ -92,6 +92,12 @@ fn every_reply_round_trips() {
                 reason: "out of memory".into(),
             }),
         }),
+        Reply::Loaded(LoadInfo {
+            device: None,
+            warning: Some(EngineWarning::AutoPlaced {
+                reason: "graphics memory is short".into(),
+            }),
+        }),
         Reply::Progress(100),
         Reply::Transcript(Transcript::default()),
         Reply::Transcript(Transcript {

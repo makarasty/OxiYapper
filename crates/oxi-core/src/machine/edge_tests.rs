@@ -487,6 +487,35 @@ fn sleep_mid_recording_keeps_speech_and_resume_reinstalls_the_hook() {
 }
 
 #[test]
+fn a_graphics_memory_drop_frees_an_idle_model_and_waits_for_a_recording() {
+    // Idle with the model loaded: freed at once.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, false)));
+    s.at(0, Event::ModelLoaded);
+    assert_eq!(s.core(10, Event::GraphicsMemoryLow), [Effect::Unload]);
+    // Nothing loaded: the late event frees nothing and leaves nothing pending.
+    assert_eq!(s.core(20, Event::GraphicsMemoryLow), []);
+    s.at(30, Event::ModelLoaded);
+    assert_eq!(
+        s.core(40, Event::Tick),
+        [],
+        "the stale event must not free the next model"
+    );
+
+    // A job in hand: the model stays until the paste is done, then it goes.
+    let mut s = Sim(State::new(cfg(Mode::Push, OtherKey::Auto, false)));
+    pasting(&mut s);
+    assert_eq!(s.core(650, Event::GraphicsMemoryLow), []);
+    let fx = s.core(
+        900,
+        Event::PasteDone {
+            job: J0,
+            outcome: PasteOutcome::Pasted,
+        },
+    );
+    assert!(fx.contains(&Effect::Unload), "{fx:?}");
+}
+
+#[test]
 fn a_kept_cancel_shows_no_text_over_a_newer_recording() {
     let mut s = Sim::recording(cfg(Mode::Push, OtherKey::Always, false));
     s.at(100, Event::SpeechHeard);

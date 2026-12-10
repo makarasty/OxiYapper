@@ -369,6 +369,12 @@ pub fn find(id: &str) -> Option<&'static ModelEntry> {
     MODELS.iter().find(|m| m.id == id)
 }
 
+/// The compact file of the full model `id` (`turbo` has `turbo-compact`); `None` for a compact
+/// file, a model with none and `"custom"`.
+pub fn compact_of(id: &str) -> Option<&'static ModelEntry> {
+    MODELS.iter().find(|m| m.id != id && family(m.id) == id)
+}
+
 /// Registry entry stored under `file_name`; `None` means a custom model (loaded as is).
 pub fn find_by_file_name(file_name: &str) -> Option<&'static ModelEntry> {
     MODELS.iter().find(|m| m.file_name == file_name)
@@ -609,6 +615,18 @@ mod tests {
         assert_eq!(by_accuracy(Language::EN).next(), Some("large-v3"));
         assert!(by_accuracy(Language::EN).any(|id| id == "distil-en"));
         assert!(!by_accuracy(Language::AUTO).any(|id| facts(id).only.is_some()));
+    }
+
+    #[test]
+    fn a_full_model_finds_its_compact_file() {
+        assert_eq!(compact_of("turbo").map(|m| m.id), Some("turbo-compact"));
+        assert_eq!(
+            compact_of("podlodka").map(|m| m.id),
+            Some("podlodka-compact")
+        );
+        for none in ["turbo-compact", "small", "custom", "nope"] {
+            assert_eq!(compact_of(none), None, "{none}");
+        }
     }
 
     #[test]
