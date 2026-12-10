@@ -649,7 +649,9 @@ mod tests {
     }
 
     /// R7.1 review: the daemon's own trim walk leaves what the callback touches in the working set
-    /// (the thread's TEB, the PEB and the TLS array too), while pages that are not pinned go.
+    /// (the thread's TEB too), while pages that are not pinned go. Not checked: the PEB (the trim
+    /// thread's own allocations read it, so it is resident whatever is pinned) and the hook
+    /// statics (the walk keeps the exe's written pages whole).
     #[test]
     fn pinned_hook_pages_stay_resident_through_the_trim() {
         use super::super::pin;
@@ -658,42 +660,54 @@ mod tests {
         pin_hot_pages();
         let control = vec![7u8; 128 * 4096];
         std::hint::black_box(&control);
-        super::super::trim_private_pages(|| true);
+        // Every address is read before the trim and only queried after it, on the trim's own
+        // thread: this thread waits in `join`, so nothing here pulls a page back in (the trim's
+        // own failed calls write the last error into its caller's TEB, and any read of the
+        // state or the ring would fault their pages in).
         let (mut low, mut high) = (0usize, 0usize);
         // SAFETY: two valid out-pointers.
         unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
-        let state = STATE.with(|cell| ptr::from_ref(cell) as usize);
-        let (chord, ring_state, ring_slots) = STATE.with(|cell| {
+        let (state, chord, ring_state, ring_slots) = STATE.with(|cell| {
             let s = cell.borrow();
             let s = s.as_ref().unwrap();
             (
+                ptr::from_ref(cell) as usize,
                 s.tracker.chord().buffer_span().0,
                 s.on_event.ring.state_span(),
                 s.on_event.ring.slots_span(),
             )
         });
         let teb = pin::teb();
-        for (what, addr) in [
+        let pinned: Vec<(&str, usize)> = vec![
             ("state cell", state),
             ("chord buffer", chord),
             ("stack top", high - 8),
             ("stack, 32 KB down", high - 32 * 1024),
-            ("own-key counter", ptr::from_ref(&OWN_KEYS) as usize),
             ("ring counters", ring_state.0),
             ("ring first slot", ring_slots.0),
             ("ring last slot", ring_slots.0 + ring_slots.1 - 1),
             ("TEB first page", teb),
             ("TEB last page", teb + 0x1800),
-            ("PEB", pin::peb()),
-        ] {
-            assert!(resident(addr), "{what} was trimmed");
-        }
-        let gone = (0..128)
-            .filter(|&i| !resident(control.as_ptr() as usize + i * 4096))
-            .count();
+        ];
+        let control_pages: Vec<usize> = (0..128)
+            .map(|i| control.as_ptr() as usize + i * 4096)
+            .collect();
+        let (lost, control_left) = thread::spawn(move || {
+            super::super::trim_private_pages(|| true);
+            let lost: Vec<&str> = pinned
+                .iter()
+                .filter(|&&(_, addr)| !resident(addr))
+                .map(|&(what, _)| what)
+                .collect();
+            let left = control_pages.iter().filter(|&&p| resident(p)).count();
+            (lost, left)
+        })
+        .join()
+        .unwrap();
+        assert!(lost.is_empty(), "trimmed away: {lost:?}");
         assert!(
-            gone > 64,
-            "the control pages stayed resident ({gone} of 128 left)"
+            control_left < 64,
+            "the control pages stayed resident ({control_left} of 128 left)"
         );
     }
 
