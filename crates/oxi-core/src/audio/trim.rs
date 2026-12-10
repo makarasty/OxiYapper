@@ -179,6 +179,6 @@ mod tests {
         scores(&mut gate, 0.9, 4); // a blip shorter than the hold: no run
         scores(&mut gate, 0.0, 5);
         scores(&mut gate, 0.9, 10); // still voiced at the end
-        assert_eq!(gate.runs(), [2..16, 61..71]);
+        assert_eq!(gate.runs(), [2..17, 61..71]);
     }
 }

@@ -3674,7 +3674,12 @@ enabled = false
         );
         // The made-up voice at -20 dBFS, which the voice gate's own tests count as voice.
         let voice = oxi_core::audio::synthetic_voice(8_000, 0.1);
-        let samples: Vec<f32> = [&voice[..], &[0.0; 32_000], &voice[..]].concat();
+        let samples: Vec<f32> = voice
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(0.0, 32_000))
+            .chain(voice.iter().copied())
+            .collect();
         oxi_platform::wav::write_wav(&wav_path(&folder, ID), &samples).unwrap();
         // Picked again, so the new audio is read.
         let s = window.global::<HistoryState>();

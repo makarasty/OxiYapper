@@ -131,10 +131,18 @@ mod tests {
         min_piece: Millis(1600),
     };
 
+    /// Name, silent frames before, (voiced, silent) frame pairs, the cuts wanted.
+    type Case = (
+        &'static str,
+        usize,
+        &'static [(usize, usize)],
+        &'static [usize],
+    );
+
     #[test]
     fn audio_pieces_table() {
         // 480 ms is 30 frames, 1600 ms is 100 frames; the cut sits 15 frames into the pause.
-        let cases: [(&str, usize, &[(usize, usize)], &[usize]); 6] = [
+        let cases: [Case; 6] = [
             ("one long phrase, no pause", 10, &[(400, 5)], &[]),
             ("pause too short", 10, &[(120, 29), (120, 20)], &[]),
             (
@@ -174,8 +182,9 @@ mod tests {
         // A run still going at the pause's 30th frame is judged when it ends: here it is a
         // real run, so the gap was short and no cut.
         let mut s = Splitter::new(RULE);
-        let runs = [0..120];
-        assert_eq!(s.poll(Some(0), &runs, Some(140), 160), None);
+        let run = 0..120;
+        let runs = std::slice::from_ref(&run);
+        assert_eq!(s.poll(Some(0), runs, Some(140), 160), None);
         let runs = [0..120, 140..200];
         assert_eq!(s.poll(Some(0), &runs, None, 220), None);
     }

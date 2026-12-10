@@ -767,23 +767,23 @@ mod signals {
             pause: Millis(500),
             min_piece: Millis(1500),
         };
-        let o = Audio {
+        let cutting = Audio {
             normalize: false,
             pieces: Some(rule),
             ..opts()
         };
-        let s = parts.concat();
-        let mut p = Pipeline::new(SAMPLE_RATE, &o).unwrap();
+        let input = parts.concat();
+        let mut pipe = Pipeline::new(SAMPLE_RATE, &cutting).unwrap();
         let mut pieces = Vec::new();
-        for window in s.chunks(CHUNK_SAMPLES) {
-            p.push(window).unwrap();
-            pieces.extend(std::iter::from_fn(|| p.take_piece()));
+        for window in input.chunks(CHUNK_SAMPLES) {
+            pipe.push(window).unwrap();
+            pieces.extend(std::iter::from_fn(|| pipe.take_piece()));
         }
-        let f = p.finish_with_stats().unwrap();
-        assert_eq!((pieces.len(), f.pieces), (2, 2));
+        let done = pipe.finish_with_stats().unwrap();
+        assert_eq!((pieces.len(), done.pieces), (2, 2));
         let mut joined = pieces.concat();
-        joined.extend(f.tail.unwrap());
-        assert_eq!(joined, f.samples);
+        joined.extend(done.tail.unwrap());
+        assert_eq!(joined, done.samples);
         // Each cut sits in a pause, the first piece holds the first phrase whole.
         assert!(
             (2000 * MS..3300 * MS).contains(&pieces[0].len()),
@@ -791,16 +791,16 @@ mod signals {
             pieces[0].len()
         );
         // Without the rule nothing is cut and the clip is the same.
-        let (q, _) = record(
+        let (plain, _) = record(
             &parts,
             &Audio {
                 normalize: false,
                 ..opts()
             },
         );
-        let whole = q.finish_with_stats().unwrap();
+        let whole = plain.finish_with_stats().unwrap();
         assert_eq!((whole.pieces, whole.tail.is_none()), (0, true));
-        assert_eq!(whole.samples, f.samples);
+        assert_eq!(whole.samples, done.samples);
     }
 
     #[test]
