@@ -14,6 +14,7 @@ All notable changes to OxiYapper are listed here. The format follows [Keep a Cha
 ### Changed
 
 - Whisper runs in a child process of the same exe that ends when the model unloads, so the tray app returns to its idle size (no Vulkan loader or GPU driver left in it), and a GPU failure no longer takes down the hotkey. The settings window's GPU list comes from a short-lived child too.
+- The idle app gives its own memory pages back to Windows five seconds after start-up, a dictation, a model unload or a closed settings window: Task Manager's Memory for it falls from about 3.2 MB to about 1 MB.
 - The dictation language is Auto by default; the Recommended mark in the model gallery follows it.
 - Windows 10 and 11 (64-bit) only. Linux and macOS archives are no longer released and the CUDA build is dropped; they may return once there is a way to test them.
 - The README covers the wizard, Auto, updates, the two network uses (model download and update check) and the new download files.

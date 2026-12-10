@@ -267,6 +267,12 @@ impl Phase {
 pub struct PhaseCell(Arc<AtomicU8>);
 
 impl PhaseCell {
+    /// Address of the shared cell, for a platform that keeps the pages a key hook reads resident.
+    #[must_use]
+    pub fn addr(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     pub fn store(&self, phase: Phase) {
         self.0.store(phase.as_u8(), Ordering::Relaxed);
     }

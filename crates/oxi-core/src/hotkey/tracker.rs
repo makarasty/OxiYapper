@@ -89,7 +89,10 @@ impl Tracker {
 
     /// Replaces the chord. A held old chord ends without `ChordUp`; the watchdog sees it.
     pub fn set_chord(&mut self, chord: Chord) {
-        self.chord = chord;
+        // The same chord keeps its buffer, which the key hook's platform code has pinned in memory.
+        if self.chord != chord {
+            self.chord = chord;
+        }
         self.active = false;
     }
 

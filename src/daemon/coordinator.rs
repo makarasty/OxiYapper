@@ -347,7 +347,11 @@ impl<H: ChordHook> Coordinator<H> {
             self.window_up = up;
             self.pushed = None;
         }
+        let was = self.state.phase();
         self.dispatch(msg, now);
+        if was != Phase::Idle && self.state.phase() == Phase::Idle {
+            super::trim::soon();
+        }
         if self.update.is_some()
             && !self.quitting
             && self.state.phase() == Phase::Idle
@@ -1121,7 +1125,10 @@ impl<H: ChordHook> Coordinator<H> {
             Effect::DropJob(job) => self.drop_job(job),
             Effect::KeepCancelled(job) => self.keep_cancelled(job),
             Effect::Preload => send(&self.workers.whisper, WhisperCmd::Preload),
-            Effect::Unload => send(&self.workers.whisper, WhisperCmd::Unload),
+            Effect::Unload => {
+                send(&self.workers.whisper, WhisperCmd::Unload);
+                super::trim::soon();
+            }
             Effect::Transcribe(job) => return self.transcribe(job),
             Effect::Paste(job) => {
                 // How long the hold gap kept the finished text; no text in the line.

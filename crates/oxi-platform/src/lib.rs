@@ -37,3 +37,16 @@ pub fn reduced_motion() -> bool {
 pub const fn reduced_motion() -> bool {
     false
 }
+
+/// Gives this process's own pages (heaps, stacks, written image pages) back to the OS now; each
+/// returns on its next use. The code mapped from files and the pages the key hook pinned stay, and
+/// the walk ends early once `keep_going` is false. Only Windows reports idle memory this way, so
+/// elsewhere it does nothing.
+#[cfg(target_os = "windows")]
+pub fn trim_private_pages(keep_going: impl Fn() -> bool) {
+    os::trim_private_pages(keep_going);
+}
+
+/// Gives this process's own pages back to the OS now; does nothing off Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn trim_private_pages(_keep_going: impl Fn() -> bool) {}
