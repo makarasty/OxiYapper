@@ -11,4 +11,6 @@ models/*.bin
 *.key
 dictations/
 /data/
+# Scratch for benches and portable copies (AGENTS rule 11); emptied after each task.
+/tmp/
 .claude/settings.local.json

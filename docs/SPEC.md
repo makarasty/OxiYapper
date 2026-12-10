@@ -133,9 +133,13 @@ Owner goal: the app may stay running all day because it costs next to nothing wh
 
 ## Decided in round 7 (2026-12-10)
 
-Owner goal: the machine's RAM and processor are loaded and the graphics card is usually free, so dictation runs on the card; a gamer whose card is at 100 % but whose graphics memory has room still uses it; where graphics memory is short it runs on the processor; when both fit, the faster device on that machine wins.
+Owner goal, in the owner's words: the app sits in autostart and is not felt («жрало минимальнейшее количество оперативной памяти... прям 1 мегабайт или что-то в духе такого»); two keys load the model with as little extra RAM as possible and transcribe with the best quality available («можно проходиться несколько раз разными моделями»); the machine's RAM and processor are loaded, the graphics card is usually free, so the work goes there. For another person: graphics card busy but graphics memory free, use the graphics memory; graphics memory short, use the processor; the faster of the two on that machine wins («что лучше, на каждом устройстве, насколько оно быстро там и там»).
 
-- "Run on: Auto" decides at each load from the graphics memory the OS offers the app (budget), the model's need (file size times 6/5, plus a 512 MiB margin), the compact file when it is on disk, and the speeds measured this session; a named card or the processor is honoured as chosen. When Auto picks the processor or the compact file because memory is short, the log and the Model page say so, and the next load decides again. While an Auto-placed model sits on a card and the OS cuts the budget below its need, the model is freed once the app is idle.
+- Idle target: the daemon's "Memory" in Task Manager (private working set) as close to 1 MB as Windows allows, with no slower start of a recording. Measured by a script anyone can rerun.
+- Where the model runs is decided per load from the graphics memory budget the OS reports and the measured speed of each device on this machine; the person still can pin a device.
+  Built (R7.2): Auto needs the model file size times 6/5 plus a 512 MiB margin of the budget; with no room it takes the compact file on the card when that is on disk, else the processor, and says why in the log and on the Model page; the next load decides again. While an Auto-placed model sits on a card and the OS cuts the budget below its need, the model is freed once the app is idle.
+- Libraries are kept current; held-back majors are upgraded or carry a dated reason (owner: «уйти от legacy... не против отрефакторить все»).
+- Every speed, memory or quality claim in the README is reproducible by a documented command and is the base for the next optimisation.
 
 ## OPEN
 
