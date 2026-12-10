@@ -446,34 +446,37 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 samples,
                 profile,
             } => self.piece(session, &samples, &profile),
-            WhisperCmd::Config(cfg) => {
-                if MachineConfig::from(&*cfg).model != self.identity() {
-                    self.cpu_reason = None;
-                    if self.loaded.is_none() {
-                        self.report(None);
-                    }
-                }
-                // Flash attention is a context parameter: the next job loads the model again,
-                // but only when what it resolves to on the loaded device differs.
-                if let Some(engine) = &self.loaded {
-                    let on_gpu = engine.info().device.is_some();
-                    let resolved =
-                        |c: &Config| tuning::flash_attn(&c.model.advanced, on_gpu).unwrap_or(false);
-                    if resolved(&cfg) != resolved(&self.cfg) {
-                        self.loaded = None;
-                        self.loaded_for = None;
-                    }
-                }
-                self.cfg = *cfg;
-                self.assets = TextAssets::load(&self.layout);
-                // Pieces decoded before a new dictionary or model setting are not joined to a
-                // tail decoded after it: that job runs whole.
-                self.stream = None;
-                // A new config may fix a model (re-downloaded, another device): try them again.
-                self.failed.clear();
-            }
+            WhisperCmd::Config(cfg) => self.config(*cfg),
             WhisperCmd::ReloadAssets => self.assets = TextAssets::load(&self.layout),
         }
+    }
+
+    /// A new active config.
+    fn config(&mut self, cfg: Config) {
+        if MachineConfig::from(&cfg).model != self.identity() {
+            self.cpu_reason = None;
+            if self.loaded.is_none() {
+                self.report(None);
+            }
+        }
+        // Flash attention is a context parameter: the next job loads the model again,
+        // but only when what it resolves to on the loaded device differs.
+        if let Some(engine) = &self.loaded {
+            let on_gpu = engine.info().device.is_some();
+            let resolved =
+                |c: &Config| tuning::flash_attn(&c.model.advanced, on_gpu).unwrap_or(false);
+            if resolved(&cfg) != resolved(&self.cfg) {
+                self.loaded = None;
+                self.loaded_for = None;
+            }
+        }
+        self.cfg = cfg;
+        self.assets = TextAssets::load(&self.layout);
+        // Pieces decoded before a new dictionary or model setting are not joined to a
+        // tail decoded after it: that job runs whole.
+        self.stream = None;
+        // A new config may fix a model (re-downloaded, another device): try them again.
+        self.failed.clear();
     }
 
     /// A piece of the recording of capture `session`, decoded while the person goes on speaking

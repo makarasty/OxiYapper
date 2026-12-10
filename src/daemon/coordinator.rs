@@ -395,23 +395,8 @@ impl<H: ChordHook> Coordinator<H> {
                 if let Some(levels) = levels {
                     self.levels.insert(job, levels);
                 }
-                // Every piece the capture cut reached whisper (each is sent before the job's
-                // audio, on the same inbox), else the whole clip runs as without streaming.
-                let streamed = self.job_session.remove(&job).and_then(|session| {
-                    let sent = self.pieces_sent.remove(&session).unwrap_or(0);
-                    (pieces > 0 && sent == pieces).then(|| Streamed {
-                        session,
-                        pieces,
-                        tail: tail.unwrap_or_default(),
-                    })
-                });
-                // A continued dictation (hold gap) is its parts' audio joined: whole again. Set
-                // before the audio is in, which may send the job to whisper at once.
-                if let Some(streamed) = streamed
-                    && !self.merges.contains_key(&job)
-                {
-                    self.streamed.insert(job, streamed);
-                }
+                // Set before the audio is in, which may send the job to whisper at once.
+                self.claim_pieces(job, pieces, tail);
                 self.job_audio(job, samples, spool, Millis(voiced_ms), now);
             }
             Inbox::Piece { session, samples } => self.piece(session, samples),
@@ -1207,6 +1192,25 @@ impl<H: ChordHook> Coordinator<H> {
         let profile = self.next_profile.take();
         let profile = profile.unwrap_or_else(|| oxi_core::paste::profile(&self.active, ""));
         self.profiles.insert(job, profile);
+    }
+
+    /// `job`'s capture cut `pieces` and left `tail`: when every piece reached whisper (each is
+    /// sent before the job's audio, on the same inbox), the job asks only for the tail. A
+    /// continued dictation (hold gap) is its parts' audio joined: whole again.
+    fn claim_pieces(&mut self, job: JobId, pieces: usize, tail: Option<Vec<f32>>) {
+        let Some(session) = self.job_session.remove(&job) else {
+            return;
+        };
+        let sent = self.pieces_sent.remove(&session).unwrap_or(0);
+        if pieces > 0 && sent == pieces && !self.merges.contains_key(&job) {
+            let tail = tail.unwrap_or_default();
+            let streamed = Streamed {
+                session,
+                pieces,
+                tail,
+            };
+            self.streamed.insert(job, streamed);
+        }
     }
 
     /// A piece of capture `session` (ROADMAP R7.3) goes to whisper with the profile of its
