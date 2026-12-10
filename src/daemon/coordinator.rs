@@ -392,11 +392,7 @@ impl<H: ChordHook> Coordinator<H> {
                 pieces,
                 tail,
             } => {
-                if let Some(levels) = levels {
-                    self.levels.insert(job, levels);
-                }
-                // Set before the audio is in, which may send the job to whisper at once.
-                self.claim_pieces(job, pieces, tail);
+                self.claim_pieces(job, levels, pieces, tail);
                 self.job_audio(job, samples, spool, Millis(voiced_ms), now);
             }
             Inbox::Piece { session, samples } => self.piece(session, samples),
@@ -1194,10 +1190,20 @@ impl<H: ChordHook> Coordinator<H> {
         self.profiles.insert(job, profile);
     }
 
-    /// `job`'s capture cut `pieces` and left `tail`: when every piece reached whisper (each is
-    /// sent before the job's audio, on the same inbox), the job asks only for the tail. A
-    /// continued dictation (hold gap) is its parts' audio joined: whole again.
-    fn claim_pieces(&mut self, job: JobId, pieces: usize, tail: Option<Vec<f32>>) {
+    /// Keeps `job`'s loudness numbers. Its capture cut `pieces` and left `tail`: when every piece
+    /// reached whisper (each is sent before the job's audio, on the same inbox), the job asks
+    /// only for the tail. A continued dictation (hold gap) is its parts' audio joined: whole
+    /// again. Called before the job's audio is in, which may send the job to whisper at once.
+    fn claim_pieces(
+        &mut self,
+        job: JobId,
+        levels: Option<oxi_core::audio::Levels>,
+        pieces: usize,
+        tail: Option<Vec<f32>>,
+    ) {
+        if let Some(levels) = levels {
+            self.levels.insert(job, levels);
+        }
         let Some(session) = self.job_session.remove(&job) else {
             return;
         };
