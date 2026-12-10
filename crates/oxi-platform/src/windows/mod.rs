@@ -12,6 +12,7 @@ pub mod mapped;
 pub mod overlay;
 pub mod pin;
 pub mod pipe;
+pub(crate) mod ring;
 pub mod shortcuts;
 pub mod tray;
 

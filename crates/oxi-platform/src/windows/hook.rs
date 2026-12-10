@@ -7,18 +7,20 @@
 use std::cell::RefCell;
 use std::io;
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use oxi_core::hotkey::{Chord, Ctx, Key, KeyId, KeyInput, Tracker};
 use oxi_core::machine::{Event, Phase, PhaseCell};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PM_NOREMOVE,
     PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
@@ -27,6 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::input::MODIFIERS;
 use super::keys;
+use super::ring::{self, Ring};
 
 /// `dwExtraInfo` of every key `OxiYapper` injects ("OXIY"): the hook passes such keys untracked.
 pub const INJECT_TAG: usize = 0x4F58_4959;
@@ -100,12 +103,100 @@ struct State {
     tracker: Tracker,
     phase: PhaseCell,
     capture_swallow: bool,
-    on_event: Sender<Event>,
+    on_event: EventOut,
     on_captured: Sender<(Key, bool)>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Where the callback puts machine events: a ring that exists from the start, so the callback never
+/// allocates, and an auto-reset event that wakes [`Relay`], which hands them on in order.
+struct EventOut {
+    ring: Arc<Ring<Event>>,
+    /// The `HANDLE` of the event, as a number (`HANDLE` is not `Send`).
+    wake: usize,
+}
+
+impl EventOut {
+    /// False when the ring was full and the event is lost (counted in the ring).
+    fn send(&self, event: Event) -> bool {
+        let kept = self.ring.push(event);
+        // SAFETY: the handle is open for as long as the owning `Relay` lives, which outlives the
+        // hook thread; a failed call only delays the relay until the next event.
+        unsafe { SetEvent(self.wake as HANDLE) };
+        kept
+    }
+}
+
+/// The thread that moves events from the ring to the coordinator's channel, where a send may
+/// allocate. Ends, after a last drain, when dropped (the hook thread is gone by then).
+struct Relay {
+    stop: Arc<AtomicBool>,
+    wake: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start(ring: Arc<Ring<Event>>, to: Sender<Event>) -> io::Result<Self> {
+        // SAFETY: no security attributes, no name; an auto-reset event that starts unsignalled.
+        let wake = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if wake.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let wake = wake as usize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("hook-events".into())
+            .spawn(move || {
+                let mut warned = 0;
+                loop {
+                    // SAFETY: the handle is closed only after this thread is joined.
+                    unsafe { WaitForSingleObject(wake as HANDLE, INFINITE) };
+                    let stopping = flag.load(Ordering::Acquire);
+                    while let Some(event) = ring.pop() {
+                        if to.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    let lost = ring.dropped();
+                    if lost != warned {
+                        warned = lost;
+                        tracing::warn!(lost, "hook events lost, the ring was full");
+                    }
+                    if stopping {
+                        return;
+                    }
+                }
+            });
+        match thread {
+            Ok(thread) => Ok(Self {
+                stop,
+                wake,
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                // SAFETY: opened above and not shared.
+                unsafe { CloseHandle(wake as HANDLE) };
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // SAFETY: the handle is open until the close below.
+        unsafe { SetEvent(self.wake as HANDLE) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // SAFETY: the only thread that waits on it is joined.
+        unsafe { CloseHandle(self.wake as HANDLE) };
+    }
 }
 
 /// The global hotkey hook.
@@ -120,11 +211,16 @@ impl Hook {
         on_event: Sender<Event>,
         on_captured: Sender<(Key, bool)>,
     ) -> io::Result<HookHandle> {
+        let ring = Arc::new(Ring::new(ring::CAPACITY));
+        let relay = Relay::start(Arc::clone(&ring), on_event)?;
         let state = State {
             tracker: Tracker::new(chord),
             phase,
             capture_swallow: false,
-            on_event,
+            on_event: EventOut {
+                ring,
+                wake: relay.wake,
+            },
             on_captured,
         };
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -138,6 +234,7 @@ impl Hook {
                 thread_id,
                 commands,
                 thread: Some(thread),
+                _relay: relay,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -156,6 +253,8 @@ pub struct HookHandle {
     thread_id: u32,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// Dropped after the hook thread is joined (field order), so its last drain sees every event.
+    _relay: Relay,
 }
 
 impl HookHandle {
@@ -283,8 +382,9 @@ fn apply(command: Command, hook: &mut HHOOK) {
 /// Locks what the callback touches into the working set, so neither the daemon's idle trim
 /// ([`super::trim_private_pages`]) nor another tool that empties working sets can send it to the
 /// pagefile: a hard fault inside the callback past `LowLevelHooksTimeout` drops the hook. Runs on the
-/// hook thread (its stack, its thread-local state). The event channel's own blocks are not covered:
-/// std gives no address for them, and a new one is allocated once per 31 events.
+/// hook thread: its stack, its thread-local state, the chord buffer, the phase cell, the statics and
+/// the event ring. The key-capture channel (settings' "press the new hotkey" mode, off while
+/// dictating) still sends through `mpsc` and may allocate.
 fn pin_hot_pages() {
     use super::pin::{pin, pin_stack_top};
     pin_stack_top();
@@ -295,6 +395,10 @@ fn pin_hot_pages() {
         {
             pin_chord(&s.tracker);
             pin(s.phase.addr(), 1);
+            let ring = &s.on_event.ring;
+            for (addr, len) in [ring.state_span(), ring.slots_span()] {
+                pin(addr, len);
+            }
         }
     });
     pin(ptr::from_ref(&OWN_KEYS) as usize, size_of::<AtomicU64>());
@@ -460,11 +564,11 @@ mod tests {
     }
 
     /// Puts a tracker on the Ctrl+Alt+Shift+F24 chord into this thread's `STATE`, as the hook thread
-    /// does, and returns the end of its event channel.
-    fn install_test_state() -> Receiver<Event> {
+    /// does, and returns the consumer end of its event ring (no wake event: nobody waits on it).
+    fn install_test_state() -> Arc<Ring<Event>> {
         let chord =
             Chord::parse(&["Ctrl".into(), "Alt".into(), "Shift".into(), "F24".into()]).unwrap();
-        let (tx, events) = mpsc::channel();
+        let ring = Arc::new(Ring::new(ring::CAPACITY));
         let (captured, keep) = mpsc::channel();
         std::mem::forget(keep);
         STATE.with(|cell| {
@@ -472,11 +576,14 @@ mod tests {
                 tracker: Tracker::new(chord),
                 phase: PhaseCell::default(),
                 capture_swallow: false,
-                on_event: tx,
+                on_event: EventOut {
+                    ring: Arc::clone(&ring),
+                    wake: 0,
+                },
                 on_captured: captured,
             });
         });
-        events
+        ring
     }
 
     /// Whether the page holding `addr` is in this process's working set.
@@ -504,12 +611,42 @@ mod tests {
         info.attributes & 1 != 0 // the Valid bit
     }
 
+    /// The ring, its wake event and the relay carry a burst to the channel whole and in order, and a
+    /// drop right after the last send still delivers all of it.
+    #[test]
+    fn the_relay_hands_a_burst_on_in_order() {
+        let ring = Arc::new(Ring::new(ring::CAPACITY));
+        let (tx, rx) = mpsc::channel();
+        let relay = Relay::start(Arc::clone(&ring), tx).unwrap();
+        let out = EventOut {
+            ring,
+            wake: relay.wake,
+        };
+        for i in 0..200 {
+            let event = if i % 2 == 0 {
+                Event::ChordDown
+            } else {
+                Event::ChordUp
+            };
+            assert!(out.send(event));
+        }
+        drop(relay);
+        let got: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(got.len(), 200);
+        assert!(got.iter().enumerate().all(|(i, e)| *e
+            == if i % 2 == 0 {
+                Event::ChordDown
+            } else {
+                Event::ChordUp
+            }));
+    }
+
     /// R7.1 review: a full working-set trim (stronger than the daemon's) leaves what the callback
     /// touches in the working set, while pages that are not pinned go.
     #[test]
     fn pinned_hook_pages_stay_resident_through_a_full_trim() {
         use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
-        let _events = install_test_state();
+        let ring = install_test_state();
         pin_hot_pages();
         let control = vec![7u8; 128 * 4096];
         std::hint::black_box(&control);
@@ -528,6 +665,12 @@ mod tests {
             ("stack top", high - 8),
             ("stack, 32 KB down", high - 32 * 1024),
             ("own-key counter", ptr::from_ref(&OWN_KEYS) as usize),
+            ("ring counters", ring.state_span().0),
+            ("ring first slot", ring.slots_span().0),
+            (
+                "ring last slot",
+                ring.slots_span().0 + ring.slots_span().1 - 1,
+            ),
         ] {
             assert!(resident(addr), "{what} was trimmed");
         }
@@ -571,14 +714,14 @@ mod tests {
             }
             let total: Duration = chord_keys.iter().map(|&vk| key(vk, WM_DOWN)).sum();
             assert_eq!(
-                events.try_recv(),
-                Ok(Event::ChordDown),
+                events.pop(),
+                Some(Event::ChordDown),
                 "the probe misses the path"
             );
             for &vk in chord_keys.iter().rev() {
                 key(vk, WM_UP);
             }
-            while events.try_recv().is_ok() {}
+            while events.pop().is_some() {}
             total
         };
         for _ in 0..5 {
