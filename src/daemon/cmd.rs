@@ -222,6 +222,9 @@ pub enum WhisperCmd {
         session: u64,
         samples: Vec<f32>,
         profile: Box<Profile>,
+        /// Set by the coordinator once the recording was cancelled or joined to a continuation
+        /// (whose job runs whole): a piece still queued is skipped, one running is stopped.
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     /// Recognition test: run one set, answer `Push::TestResult`, write nothing to disk. A run
     /// that a dictation overtook in the queue answers `Busy` when its turn comes.

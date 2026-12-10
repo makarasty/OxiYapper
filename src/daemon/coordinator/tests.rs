@@ -490,9 +490,9 @@ fn pieces_go_to_whisper_and_the_job_carries_its_tail() {
         let audio = Inbox::JobAudio {
             levels: None,
             pieces,
-            tail: Some(vec![0.25; 2]),
+            tail: Some(vec![0.25; 16_000]),
             job,
-            samples: vec![0.5; 10],
+            samples: vec![0.5; 160_000],
             spool: None,
             voiced_ms: 0,
         };
@@ -506,13 +506,40 @@ fn pieces_go_to_whisper_and_the_job_carries_its_tail() {
             WhisperCmd::Transcribe { streamed, .. } => Some(streamed),
             _ => None,
         });
-        (sent, streamed.unwrap().map(|s| (s.pieces, s.tail)))
+        // The bar and the learned speed go by what whisper runs: the 1 s tail, not the 10 s.
+        let audio_ms = rig.c.run.as_ref().map(|r| r.audio_ms);
+        let streamed = streamed.unwrap().map(|s| (s.pieces, s.tail.len()));
+        (sent, streamed, audio_ms)
     };
-    assert_eq!(job_with(&mut rig, 2, 2), (2, Some((2, vec![0.25; 2]))));
+    assert_eq!(job_with(&mut rig, 2, 2), (2, Some((2, 16_000)), Some(1000)));
     let mut rig = Rig::new();
     rig.event(Event::ModelLoaded, 0);
     // The capture cut three, one never came: the whole clip runs.
-    assert_eq!(job_with(&mut rig, 2, 3), (2, None));
+    assert_eq!(job_with(&mut rig, 2, 3), (2, None, Some(10_000)));
+}
+
+/// A discarded recording's pieces still queued in whisper are skipped: their flag is set.
+#[test]
+fn a_discarded_recording_drops_its_queued_pieces() {
+    let mut rig = Rig::new();
+    rig.event(Event::ModelLoaded, 0);
+    rig.event(Event::ChordDown, 0);
+    let session = rig.c.capture;
+    let piece = Inbox::Piece {
+        session,
+        samples: vec![0.5; 4],
+    };
+    rig.c.handle(piece, Millis(500));
+    let flag = drain(&rig.whisper)
+        .into_iter()
+        .find_map(|c| match c {
+            WhisperCmd::Piece { dropped, .. } => Some(dropped),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!flag.load(Ordering::Acquire));
+    rig.c.execute(&Effect::DiscardCapture);
+    assert!(flag.load(Ordering::Acquire));
 }
 
 #[test]
@@ -991,6 +1018,13 @@ fn a_re_press_inside_the_hold_gap_makes_one_dictation_from_both_parts() {
     rig.c.handle(audio(JobId(0), 8000), Millis(1150));
     rig.c.handle(done(JobId(0), "one"), Millis(1200));
     assert!(drain(&rig.paste).is_empty(), "the paste waits for the gap");
+    // A first part whose pieces claim was still waiting: the merge ends it (no leak).
+    let leftover = Streamed {
+        session: 1,
+        pieces: 1,
+        tail: vec![0.1; 4],
+    };
+    rig.c.streamed.insert(JobId(0), leftover);
     rig.event(Event::ChordDown, 1300); // inside the gap: the dictation goes on
     rig.c.handle(Inbox::Event(Event::ChordUp), Millis(2000));
     rig.event(Event::Tick, 2100);
@@ -1025,6 +1059,10 @@ fn a_re_press_inside_the_hold_gap_makes_one_dictation_from_both_parts() {
     assert_eq!(saves, [(12_000, "one two".to_owned())], "one history entry");
     assert!(rig.c.history_audio.is_empty() && rig.c.audio.is_empty());
     assert!(rig.c.merges.is_empty());
+    assert!(
+        rig.c.streamed.is_empty(),
+        "the merged part's pieces claim is gone"
+    );
     // Review d04 #3: the carried part's profile ends with the merge.
     assert!(rig.c.profiles.is_empty(), "{:?}", rig.c.profiles.keys());
 }

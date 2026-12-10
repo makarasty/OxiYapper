@@ -3,6 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 
 use oxi_core::machine::JobId;
@@ -91,6 +93,8 @@ struct Script {
     overtake: Rc<RefCell<Option<PhaseCell>>>,
     /// What every fake engine hears.
     said: &'static str,
+    /// The prompt of every run, in order.
+    prompts: Rc<RefCell<Vec<String>>>,
 }
 
 type Loader = Box<dyn FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<Fake>>;
@@ -109,6 +113,7 @@ struct Fake {
     times: bool,
     overtake: Rc<RefCell<Option<PhaseCell>>>,
     said: &'static str,
+    prompts: Rc<RefCell<Vec<String>>>,
     run_too_long: bool,
     hang_on_cancel: bool,
     deaths: Rc<Cell<u32>>,
@@ -130,10 +135,11 @@ impl Recognizer for Fake {
         &mut self,
         samples: &[f32],
         _: Language,
-        _: &str,
+        prompt: &str,
         hooks: Hooks<'_>,
     ) -> anyhow::Result<Transcript> {
         self.heard.borrow_mut().push(samples.to_vec());
+        self.prompts.borrow_mut().push(prompt.to_owned());
         (hooks.progress)(40);
         if let Some(phase) = &*self.overtake.borrow() {
             phase.store(Phase::Recording);
@@ -190,6 +196,7 @@ impl Script {
             heard: Rc::default(),
             overtake: Rc::default(),
             said: "hello",
+            prompts: Rc::default(),
         }
     }
 
@@ -217,6 +224,7 @@ impl Script {
                 times: false,
                 overtake: s.overtake.clone(),
                 said: s.said,
+                prompts: s.prompts.clone(),
                 run_too_long: s.run_too_long,
                 hang_on_cancel: s.hang_on_cancel,
                 deaths: s.deaths.clone(),
@@ -342,12 +350,13 @@ fn streamed_pieces_leave_only_the_tail_and_a_broken_chain_runs_whole() {
     w.handle(WhisperCmd::Config(r.cfg(DeviceChoice::Cpu)));
     w.handle(WhisperCmd::Preload);
     assert_eq!(event(&rx), Event::ModelLoaded);
-    let piece = |w: &mut TestWorker, session, v: f32| {
+    let piece = |w: &mut TestWorker, session, v: f32, dropped: bool| {
         let profile = Box::new(oxi_core::paste::profile(&w.cfg, ""));
         w.handle(WhisperCmd::Piece {
             session,
             samples: vec![v; 16_000],
             profile,
+            dropped: Arc::new(AtomicBool::new(dropped)),
         });
     };
     let transcribe = |w: &mut TestWorker, session, pieces| {
@@ -365,8 +374,8 @@ fn streamed_pieces_leave_only_the_tail_and_a_broken_chain_runs_whole() {
         });
     };
     w.phase.store(Phase::Recording);
-    piece(&mut w, 1, 1.0);
-    piece(&mut w, 1, 2.0);
+    piece(&mut w, 1, 1.0, false);
+    piece(&mut w, 1, 2.0, false);
     transcribe(&mut w, 1, 2);
     assert_eq!(text(&rx).as_deref(), Some("hello hello hello "));
     let heard = s.heard.borrow().clone();
@@ -374,20 +383,42 @@ fn streamed_pieces_leave_only_the_tail_and_a_broken_chain_runs_whole() {
         heard,
         [vec![1.0; 16_000], vec![2.0; 16_000], vec![3.0; 16_000]]
     );
+    // The earlier pieces' text follows the (empty) dictionary in the prompt.
+    assert_eq!(
+        s.prompts.borrow().clone(),
+        ["", "hello", "hello hello"].map(String::from)
+    );
     // A piece the coordinator counted but whisper never got: the whole clip.
     s.heard.borrow_mut().clear();
     w.phase.store(Phase::Recording);
-    piece(&mut w, 2, 1.0);
+    piece(&mut w, 2, 1.0, false);
     transcribe(&mut w, 2, 2);
     assert_eq!(text(&rx).as_deref(), Some("hello "));
     assert_eq!(s.heard.borrow().last(), Some(&vec![0.0; 48_000]));
     // A piece cancelled under it (every job cancelled: Idle) marks the chain: whole again.
     s.heard.borrow_mut().clear();
     w.phase.store(Phase::Idle);
-    piece(&mut w, 3, 1.0);
+    piece(&mut w, 3, 1.0, false);
     transcribe(&mut w, 3, 1);
     assert_eq!(text(&rx).as_deref(), Some("hello "));
     assert_eq!(s.heard.borrow().last(), Some(&vec![0.0; 48_000]));
+    // A recording cancelled or joined to a continuation: its queued piece is not decoded.
+    s.heard.borrow_mut().clear();
+    w.phase.store(Phase::Recording);
+    piece(&mut w, 4, 1.0, true);
+    assert!(s.heard.borrow().is_empty(), "a dropped piece is skipped");
+    transcribe(&mut w, 4, 1);
+    assert_eq!(s.heard.borrow().as_slice(), [vec![0.0; 48_000]]);
+    assert_eq!(text(&rx).as_deref(), Some("hello "));
+    // Prompt "None": the person wants no prompt, so no earlier text goes in either.
+    let mut cfg = r.cfg(DeviceChoice::Cpu);
+    cfg.model.advanced.prompt_source = Some(PromptSource::None);
+    w.handle(WhisperCmd::Config(cfg));
+    s.prompts.borrow_mut().clear();
+    w.phase.store(Phase::Recording);
+    piece(&mut w, 5, 1.0, false);
+    piece(&mut w, 5, 2.0, false);
+    assert_eq!(s.prompts.borrow().clone(), ["", ""].map(String::from));
 }
 
 #[test]
@@ -709,6 +740,7 @@ fn delete_model_unloads_what_is_loaded_and_removes_its_files() {
         },
         fail_run: false,
         heard: Rc::default(),
+        prompts: Rc::default(),
         times: false,
         overtake: Rc::default(),
         said: "hello",

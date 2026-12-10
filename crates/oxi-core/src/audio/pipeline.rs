@@ -804,6 +804,29 @@ mod signals {
     }
 
     #[test]
+    fn audio_a_single_short_word_is_kept_by_the_gate() {
+        // One short word in one push (the level detector cannot fire): earshot 2.0 with
+        // HOLD_FRAMES 5 still counts 250 ms of speech in it, so the trim cuts around the word
+        // instead of calling it nothing heard (pinned after the 2026-12-10 swap).
+        for (ms, dbfs) in [(270, -20.0), (300, -20.0), (300, -30.0)] {
+            let parts = [silence(800), voice(ms, dbfs), silence(800)];
+            let mut p = Pipeline::new(SAMPLE_RATE, &opts()).unwrap();
+            p.push(&parts.concat()).unwrap();
+            let done = p.finish_with_stats().unwrap();
+            assert_eq!(done.trim, Trim::Cut, "{ms} ms at {dbfs} dBFS");
+            assert!(
+                done.samples.len() >= ms * MS,
+                "{ms} ms: {}",
+                done.samples.len()
+            );
+            assert!(
+                done.samples.len() < 1600 * MS,
+                "the silence around it is cut"
+            );
+        }
+    }
+
+    #[test]
     fn audio_trim_off_keeps_everything() {
         let o = Audio {
             trim: false,

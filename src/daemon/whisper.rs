@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use oxi_core::audio::{self, AudioError};
-use oxi_core::config::{Advanced, Audio, Config, PasteMode};
+use oxi_core::config::{Advanced, Audio, Config, PasteMode, PromptSource};
 use oxi_core::device::DeviceChoice;
 use oxi_core::history::HistoryId;
 use oxi_core::ipc::{
@@ -85,9 +85,10 @@ enum Tap {
     None,
     /// A dictation: to the coordinator, and the run stops when every job is cancelled.
     Job(JobId),
-    /// A piece of a recording still going: no progress (the pill shows the recording), and it
-    /// stops like a job when every job is cancelled.
-    Piece,
+    /// A piece of a recording still going: no progress (the pill shows the recording); it stops
+    /// like a job when every job is cancelled, and when its flag says the recording was
+    /// cancelled or joined to a continuation.
+    Piece(std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// A recognition test: to the settings window as `TestProgress`.
     Test {
         id: u32,
@@ -445,7 +446,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 session,
                 samples,
                 profile,
-            } => self.piece(session, &samples, &profile),
+                dropped,
+            } => self.piece(session, &samples, &profile, dropped),
             WhisperCmd::Config(cfg) => self.config(*cfg),
             WhisperCmd::ReloadAssets => self.assets = TextAssets::load(&self.layout),
         }
@@ -483,7 +485,13 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
     /// (ROADMAP R7.3), with the text of its earlier pieces after the dictionary in the prompt.
     /// A piece that fails (no model, a dead engine, a cancel) marks the recording: its job then
     /// runs whole, and its failure is told there, once.
-    fn piece(&mut self, session: u64, samples: &[f32], profile: &Profile) {
+    fn piece(
+        &mut self,
+        session: u64,
+        samples: &[f32],
+        profile: &Profile,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let model = self.usable(profile.model.clone());
         let mut stream = match self.stream.take() {
             Some(s) if s.session == session => s,
@@ -497,8 +505,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             },
         };
         let started = Instant::now();
-        if stream.ok && stream.model == model {
-            self.tap = Tap::Piece;
+        if stream.ok && stream.model == model && !dropped.load(Ordering::Acquire) {
+            self.tap = Tap::Piece(dropped);
             self.carry = stream.text();
             let got = self.with_profile(profile, &model, |w| w.recognise(samples));
             self.carry.clear();
@@ -1244,7 +1252,7 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             });
         }
         let mut progress = |percent: u8| match &tap {
-            Tap::None | Tap::Piece => {}
+            Tap::None | Tap::Piece(_) => {}
             Tap::Job(job) => {
                 let _ = inbox.send(Inbox::Progress { job: *job, percent });
             }
@@ -1258,17 +1266,19 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
         };
         // Every job cancelled leaves the phase Idle; a test only runs while it is Idle already. A
         // timing run stops for a dictation (it leaves Idle) and when the window stops it.
-        let is_job = matches!(self.tap, Tap::Job(_) | Tap::Piece);
+        let is_job = matches!(self.tap, Tap::Job(_) | Tap::Piece(_));
         let timing = self.want_times;
         let stop = match &tap {
             Tap::Test { reply, .. } => reply.words_stop().cloned(),
+            Tap::Piece(dropped) => Some(dropped.clone()),
             _ => None,
         };
         let cancel = move || {
             let idle = phase.load() == Phase::Idle;
             let stopped = stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+            // `stopped` of a job is a piece whose recording was cancelled or joined.
             if is_job {
-                idle
+                idle || stopped
             } else {
                 timing && (!idle || stopped)
             }
@@ -1286,7 +1296,8 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
             ""
         };
         let mut prompt = tuning::prompt(&self.cfg.model.advanced, dictionary);
-        if !self.carry.is_empty() {
+        // "None" is the person's choice of no prompt at all: no earlier text either.
+        if !self.carry.is_empty() && self.cfg.model.advanced.prompt_source() != PromptSource::None {
             prompt = oxi_core::dictionary::piece_prompt(&prompt, &self.carry);
         }
         let started = Instant::now();
