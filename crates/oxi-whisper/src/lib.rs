@@ -48,6 +48,11 @@ pub enum Error {
     /// log and the tray reason, never dictated text.
     #[error("{0}")]
     Worker(String),
+    /// The worker child took no byte of a Transcribe frame for too long (suspended or hung) and was
+    /// killed. The child reads its input on a thread of its own, so this says nothing about the
+    /// GPU.
+    #[error("the speech engine stopped reading its input")]
+    Stalled,
     /// The worker process could not be started (blocked, no memory for it): says nothing about
     /// the model file.
     #[error("the speech engine process could not start: {0}")]

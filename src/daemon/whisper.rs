@@ -119,6 +119,13 @@ fn was_too_long(e: &anyhow::Error) -> bool {
     )
 }
 
+fn was_stalled(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<oxi_whisper::Error>(),
+        Some(oxi_whisper::Error::Stalled)
+    )
+}
+
 fn was_cancelled(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<oxi_whisper::Error>(),
@@ -947,6 +954,14 @@ impl<R: Recognizer, L: FnMut(&Path, &DeviceChoice, &Advanced) -> anyhow::Result<
                 if self.loaded.as_ref().is_some_and(|engine| !engine.alive()) {
                     self.loaded = None;
                 }
+                return Ok(None);
+            }
+            // The child was killed for reading nothing (suspended, hung). It reads requests on a
+            // thread of its own, so this is no verdict on the GPU: no retry (the wait was long),
+            // no pin; the next job starts a fresh child.
+            if was_stalled(&e) {
+                tracing::warn!("the speech engine stopped reading its input, dropping it");
+                self.loaded = None;
                 return Ok(None);
             }
             // Not the engine's fault, and nothing was sent: it stays loaded, on its device.
