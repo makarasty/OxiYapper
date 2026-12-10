@@ -129,6 +129,7 @@ enum Ctx {
     Both,
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per command-line flag")]
 fn parse_args(args: &[String]) -> Result<Args> {
     let (mut dir, mut model, mut prompt_file) = (None, None, None);
     let (mut gpu, mut lang) = (DeviceChoice::Auto, Language::AUTO);
@@ -1550,15 +1551,15 @@ mod tests {
 
     #[test]
     fn a_named_reference_leaves_out_the_scored_engine_and_never_the_combinations() {
-        let (a, b, c): (&[&str], &[&str], &[&str]) = (
+        let (one, two, odd): (&[&str], &[&str], &[&str]) = (
             &["x", "docker", "run"],
             &["x", "docker", "run"],
             &["x", "podman", "run"],
         );
-        let mut r = runs_named(&[("a", a), ("b", b), ("c", c), ("loc", c)]);
-        r.reference = vec![0, 1, 2];
-        add_combos(&mut r, &[vec!["loc".to_owned(), "a".to_owned()]]).unwrap();
-        let t = consensus_table(&r);
+        let mut engines = runs_named(&[("a", one), ("b", two), ("c", odd), ("loc", odd)]);
+        engines.reference = vec![0, 1, 2];
+        add_combos(&mut engines, &[vec!["loc".to_owned(), "a".to_owned()]]).unwrap();
+        let t = consensus_table(&engines);
         assert!(
             t[0].contains("ROVER of a, b, c (the scored one left out)"),
             "{}",
@@ -1570,9 +1571,9 @@ mod tests {
             "{}",
             row(&t, "loc")
         );
-        // The combination of loc and a is a tie where the two differ; times are summed per record.
+        // The combination of loc and a is a tie where the two differ; times are summed per record (one record here: 10 + 10).
         assert!(
-            row(&t, "a+loc").ends_with("\t20\t40"),
+            row(&t, "a+loc").ends_with("\t20\t20"),
             "{}",
             row(&t, "a+loc")
         );
