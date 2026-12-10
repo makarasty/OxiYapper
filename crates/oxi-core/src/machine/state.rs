@@ -352,10 +352,7 @@ impl State {
                 self.model_for = Some(self.cfg.model.clone());
             }
             Event::ModelDropped => self.model_dropped(&mut fx),
-            Event::GraphicsMemoryLow => {
-                // A late event of a model that is already gone must not free the next one.
-                self.unload_when_idle |= self.model == ModelStatus::Loaded;
-            }
+            Event::GraphicsMemoryLow => self.unload_when_idle |= self.model == ModelStatus::Loaded,
             Event::ModelFailed(_) if self.stale_load() => {
                 // A model no longer selected failed: nothing to tell, the new one may load.
                 self.model = ModelStatus::Unloaded;

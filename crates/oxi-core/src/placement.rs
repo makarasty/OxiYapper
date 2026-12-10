@@ -64,7 +64,7 @@ pub fn adapter_for<'a, T>(
     adapters
         .iter()
         .find(|(n, _)| !name.is_empty() && n.trim().eq_ignore_ascii_case(name))
-        .or_else(|| match adapters {
+        .or(match adapters {
             [only] => Some(only),
             _ => None,
         })
@@ -222,7 +222,7 @@ pub fn place(input: &Input<'_>) -> Placement {
     }
     let most_free = ranked
         .iter()
-        .filter_map(|&i| input.gpus[i].memory.map(|m| m.free()))
+        .filter_map(|&i| input.gpus[i].memory.map(VideoMemory::free))
         .max()
         .unwrap_or(0);
     if let Some(twin) = input.twin_size {

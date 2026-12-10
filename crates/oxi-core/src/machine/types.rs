@@ -212,7 +212,8 @@ pub enum Event {
     ModelDropped,
     /// The OS cut the graphics memory this app may use below what the loaded model needs (a game
     /// started): the model is freed once the machine is idle, and the next key-down decides where
-    /// to load it again.
+    /// to load it again. Only a loaded model is freed: a late event of one already gone must not
+    /// free the next.
     GraphicsMemoryLow,
     ModelFailed(ModelFailure),
     /// New settings; applied when the machine is Idle (item 11).
