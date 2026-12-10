@@ -34,7 +34,9 @@ use oxi_core::audio::SAMPLE_RATE;
 use oxi_core::config::{Advanced, Audio};
 use oxi_core::device::{Device, DeviceChoice};
 use oxi_core::machine::EngineWarning;
+use oxi_core::placement;
 use oxi_core::types::{Language, Millis};
+use oxi_platform::video_memory::{self, BudgetWatch};
 
 use crate::{
     Cancel, Engine, Error, LoadInfo, Placing, Segment, Transcript, Word, list_devices, placing,
@@ -628,6 +630,35 @@ enum Inbound {
     End,
 }
 
+/// A `Load`: the model, the wait for the graphics memory budget while it sits on a card the OS
+/// reported a budget for (its alarm comes back through `alarm`), and the reply.
+fn load_request(
+    path: &Path,
+    choice: &DeviceChoice,
+    adv: &Advanced,
+    placing: Option<&Placing>,
+    alarm: &mpsc::Sender<Inbound>,
+) -> (Option<Engine>, Option<BudgetWatch>, Reply) {
+    match placing::load(path, choice, adv, placing) {
+        Ok(placed) => {
+            let info = placed.engine.info().clone();
+            let wait = placed.watch.and_then(|(adapter, need)| {
+                let alarm = alarm.clone();
+                video_memory::watch(&adapter, move |now| {
+                    if placement::budget_too_low(need, now.budget) {
+                        let _ = alarm.send(Inbound::MemoryLow {
+                            budget: now.budget,
+                            need,
+                        });
+                    }
+                })
+            });
+            (Some(placed.engine), wait, Reply::Loaded(info))
+        }
+        Err(e) => (None, None, Reply::failed(&e)),
+    }
+}
+
 /// Whole MiB, saturating for the wire.
 fn mib(bytes: u64) -> u32 {
     u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
@@ -663,7 +694,7 @@ fn serve(
         })?;
     let mut engine: Option<Engine> = None;
     // Alive while the model sits on a card the OS reported a budget for; ends with it.
-    let mut budget_wait: Option<oxi_platform::video_memory::BudgetWatch> = None;
+    let mut budget_wait: Option<BudgetWatch> = None;
     for inbound in requests {
         let request = match inbound {
             Inbound::Request(request) => request,
@@ -690,27 +721,11 @@ fn serve(
                 placing,
             } => {
                 // The old model goes first: two would not fit the memory one needs.
-                engine = None;
-                drop(budget_wait.take());
-                match placing::load(&path, &choice, &adv, placing.as_ref()) {
-                    Ok(placed) => {
-                        let info = placed.engine.info().clone();
-                        engine = Some(placed.engine);
-                        budget_wait = placed.watch.and_then(|(adapter, need)| {
-                            let tx = wait_tx.clone();
-                            oxi_platform::video_memory::watch(&adapter, move |now| {
-                                if oxi_core::placement::budget_too_low(need, now.budget) {
-                                    let _ = tx.send(Inbound::MemoryLow {
-                                        budget: now.budget,
-                                        need,
-                                    });
-                                }
-                            })
-                        });
-                        Reply::Loaded(info)
-                    }
-                    Err(e) => Reply::failed(&e),
-                }
+                let _ = (engine.take(), budget_wait.take());
+                let (loaded, wait, reply) =
+                    load_request(&path, &choice, &adv, placing.as_ref(), &wait_tx);
+                (engine, budget_wait) = (loaded, wait);
+                reply
             }
             Request::SetAdvanced(adv) => {
                 if let Some(e) = &mut engine {
