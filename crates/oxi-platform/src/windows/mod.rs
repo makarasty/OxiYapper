@@ -10,6 +10,7 @@ pub mod keys;
 pub mod launchers;
 pub mod mapped;
 pub mod overlay;
+pub mod pin;
 pub mod pipe;
 pub mod shortcuts;
 pub mod tray;
@@ -32,8 +33,11 @@ pub fn trim_working_set() {
 /// Gives back the pages that count as this process's own memory (heaps, stacks, the written
 /// pages of the exe and its DLLs) and keeps the code that is only mapped from files: Task
 /// Manager's "Memory" is the private working set, and the code a key-down runs then needs no
-/// page fault. `VirtualUnlock` on a page that is not locked removes it from the working set.
-pub fn trim_private_pages() {
+/// page fault. `VirtualUnlock` on a page that is not locked removes it from the working set (and
+/// on a locked one it unlocks it, so the pages of [`pin`] are cut out of every range). The walk
+/// stops at the first range after `keep_going` turns false: a key-down that arrives meanwhile
+/// is not trimmed under.
+pub fn trim_private_pages(keep_going: impl Fn() -> bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
         PAGE_EXECUTE_READ, PAGE_READONLY, VirtualQuery, VirtualUnlock,
@@ -50,7 +54,7 @@ pub fn trim_private_pages() {
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        if got == 0 {
+        if got == 0 || !keep_going() {
             return;
         }
         let read_only_image = info.Type == MEM_IMAGE
@@ -59,8 +63,12 @@ pub fn trim_private_pages() {
             && (info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE)
             && !read_only_image
         {
-            // SAFETY: a committed range of this process; the call only drops it from the working set.
-            unsafe { VirtualUnlock(info.BaseAddress, info.RegionSize) };
+            let base = info.BaseAddress as usize;
+            for (start, end) in pin::unpinned(base, base.saturating_add(info.RegionSize)) {
+                // SAFETY: a committed range of this process; the call only drops it from the
+                // working set.
+                unsafe { VirtualUnlock(start as *const _, end - start) };
+            }
         }
         let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
             return;

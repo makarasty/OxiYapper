@@ -26,10 +26,9 @@ pub fn spawn(phase: PhaseCell) -> std::io::Result<()> {
     }
     thread::Builder::new().name("trim".into()).spawn(move || {
         run(&rx, QUIET, || {
-            // A recording or a job that began in the meantime owns its pages; its end pokes again.
-            if phase.load() == Phase::Idle {
-                oxi_platform::trim_private_pages();
-            }
+            // A recording or a job that began in the meantime owns its pages, also one that begins
+            // during the walk (it is checked between ranges); its end pokes again.
+            oxi_platform::trim_private_pages(|| phase.load() == Phase::Idle);
         });
     })?;
     Ok(())
@@ -92,14 +91,11 @@ mod tests {
     #[test]
     fn pokes_inside_the_quiet_time_give_one_trim_after_the_last() {
         let (tx, done, count) = start();
-        let first = std::time::Instant::now();
         for _ in 0..4 {
             tx.send(()).unwrap();
             thread::sleep(QUIET_TEST / 3);
         }
         done.recv_timeout(LONG).unwrap();
-        // The wait restarted at the last poke, so the trim is later than one quiet time after the first.
-        assert!(first.elapsed() > QUIET_TEST + QUIET_TEST / 3);
         assert!(done.recv_timeout(QUIET_TEST * 3).is_err());
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }

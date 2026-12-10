@@ -220,6 +220,7 @@ fn run(state: State, commands: &Receiver<Command>, ready: &Sender<io::Result<u32
     // PostThreadMessageW cannot fail once `ready` is sent.
     unsafe { PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
     STATE.set(Some(state));
+    pin_hot_pages();
     let mut hook = match install() {
         Ok(hook) => hook,
         Err(e) => {
@@ -254,7 +255,11 @@ fn apply(command: Command, hook: &mut HHOOK) {
     STATE.with_borrow_mut(|state| {
         let Some(s) = state.as_mut() else { return };
         match command {
-            Command::SetChord(chord) => s.tracker.set_chord(chord),
+            Command::SetChord(chord) => {
+                s.tracker.set_chord(chord);
+                // The old buffer's page stays pinned (a page or two per change); the new one's is added.
+                pin_chord(&s.tracker);
+            }
             Command::SetEscCancels(on) => s.tracker.set_esc_cancels(on),
             Command::SetCapture { on, swallow } => {
                 s.tracker.set_capture(on);
@@ -273,6 +278,36 @@ fn apply(command: Command, hook: &mut HHOOK) {
             }
         }
     });
+}
+
+/// Locks what the callback touches into the working set, so neither the daemon's idle trim
+/// ([`super::trim_private_pages`]) nor another tool that empties working sets can send it to the
+/// pagefile: a hard fault inside the callback past `LowLevelHooksTimeout` drops the hook. Runs on the
+/// hook thread (its stack, its thread-local state). The event channel's own blocks are not covered:
+/// std gives no address for them, and a new one is allocated once per 31 events.
+fn pin_hot_pages() {
+    use super::pin::{pin, pin_stack_top};
+    pin_stack_top();
+    STATE.with(|cell| {
+        pin(ptr::from_ref(cell) as usize, size_of_val(cell));
+        if let Ok(state) = cell.try_borrow()
+            && let Some(s) = state.as_ref()
+        {
+            pin_chord(&s.tracker);
+            pin(s.phase.addr(), 1);
+        }
+    });
+    pin(ptr::from_ref(&OWN_KEYS) as usize, size_of::<AtomicU64>());
+    pin(
+        ptr::from_ref(&CHORD_DOWN_AT) as usize,
+        size_of::<Mutex<Option<Instant>>>(),
+    );
+    pin(ptr::from_ref(&HOOKED) as usize, size_of::<AtomicBool>());
+}
+
+fn pin_chord(tracker: &Tracker) {
+    let (addr, len) = tracker.chord().buffer_span();
+    super::pin::pin(addr, len);
 }
 
 fn install() -> io::Result<HHOOK> {
@@ -424,19 +459,14 @@ mod tests {
         assert!(own_key(key(a, true, false), &chord, held));
     }
 
-    /// R7.1 probe, run by hand: `cargo test -p oxi-platform --lib hook::tests::trim_probe -- --ignored
-    /// --nocapture`. Feeds the callback's own code a whole chord (no key is pressed, no hook is
-    /// installed) with the process trimmed before it and without, and prints the time of the
-    /// chord's last key-down, the one that ends in `ChordDown`.
-    #[test]
-    #[ignore = "timing probe for the idle trim: it prints, it asserts no speed"]
-    fn trim_probe() {
-        const WM_DOWN: usize = 0x0100;
-        const WM_UP: usize = 0x0101;
+    /// Puts a tracker on the Ctrl+Alt+Shift+F24 chord into this thread's `STATE`, as the hook thread
+    /// does, and returns the end of its event channel.
+    fn install_test_state() -> Receiver<Event> {
         let chord =
             Chord::parse(&["Ctrl".into(), "Alt".into(), "Shift".into(), "F24".into()]).unwrap();
         let (tx, events) = mpsc::channel();
-        let (captured, _keep) = mpsc::channel();
+        let (captured, keep) = mpsc::channel();
+        std::mem::forget(keep);
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
                 tracker: Tracker::new(chord),
@@ -446,6 +476,81 @@ mod tests {
                 on_captured: captured,
             });
         });
+        events
+    }
+
+    /// Whether the page holding `addr` is in this process's working set.
+    fn resident(addr: usize) -> bool {
+        use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        #[repr(C)]
+        struct Info {
+            address: usize,
+            attributes: usize,
+        }
+        let mut info = Info {
+            address: addr & !0xfff,
+            attributes: 0,
+        };
+        // SAFETY: one PSAPI_WORKING_SET_EX_INFORMATION-shaped entry (address, flags) and its size.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                (&raw mut info).cast(),
+                u32::try_from(size_of::<Info>()).unwrap(),
+            )
+        };
+        assert_ne!(ok, 0, "QueryWorkingSetEx failed");
+        info.attributes & 1 != 0 // the Valid bit
+    }
+
+    /// R7.1 review: a full working-set trim (stronger than the daemon's) leaves what the callback
+    /// touches in the working set, while pages that are not pinned go.
+    #[test]
+    fn pinned_hook_pages_stay_resident_through_a_full_trim() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+        let _events = install_test_state();
+        pin_hot_pages();
+        let control = vec![7u8; 128 * 4096];
+        std::hint::black_box(&control);
+        super::super::trim_working_set();
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: two valid out-pointers.
+        unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+        let state = STATE.with(|cell| ptr::from_ref(cell) as usize);
+        let chord = STATE.with(|cell| {
+            let s = cell.borrow();
+            s.as_ref().unwrap().tracker.chord().buffer_span().0
+        });
+        for (what, addr) in [
+            ("state cell", state),
+            ("chord buffer", chord),
+            ("stack top", high - 8),
+            ("stack, 32 KB down", high - 32 * 1024),
+            ("own-key counter", ptr::from_ref(&OWN_KEYS) as usize),
+        ] {
+            assert!(resident(addr), "{what} was trimmed");
+        }
+        let gone = (0..128)
+            .filter(|&i| !resident(control.as_ptr() as usize + i * 4096))
+            .count();
+        assert!(
+            gone > 64,
+            "the control pages stayed resident ({gone} of 128 left)"
+        );
+    }
+
+    /// R7.1 probe, run by hand: `cargo test -p oxi-platform --lib hook::tests::trim_probe -- --ignored
+    /// --nocapture`. Feeds the callback's own code a whole chord (no key is pressed, no hook is
+    /// installed) with the process trimmed before it and without, and prints the time of the
+    /// chord's last key-down, the one that ends in `ChordDown`.
+    #[test]
+    #[ignore = "timing probe for the idle trim: it prints, it asserts no speed"]
+    fn trim_probe() {
+        const WM_DOWN: usize = 0x0100;
+        const WM_UP: usize = 0x0101;
+        let events = install_test_state();
+        pin_hot_pages();
         let key = |vk: u32, wparam: usize| {
             let event = KBDLLHOOKSTRUCT {
                 vkCode: vk,
@@ -483,7 +588,7 @@ mod tests {
         for _ in 0..40 {
             warm.push(round(None));
             trimmed.push(round(Some(super::super::trim_working_set)));
-            private.push(round(Some(super::super::trim_private_pages)));
+            private.push(round(Some(|| super::super::trim_private_pages(|| true))));
         }
         let stat = |v: &mut Vec<Duration>| {
             v.sort();

@@ -1253,8 +1253,9 @@ mod tests {
         for round in 0..44 {
             for kind in 0..3 {
                 match kind {
-                    1 => crate::trim_working_set(),
-                    2 => crate::trim_private_pages(),
+                    #[cfg(windows)]
+                    1 => crate::os::trim_working_set(),
+                    2 => crate::trim_private_pages(|| true),
                     _ => {}
                 }
                 if kind > 0 {
