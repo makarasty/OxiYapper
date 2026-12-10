@@ -481,13 +481,13 @@ mod tests {
     #[test]
     fn another_process_holding_the_card_sends_the_model_to_the_processor_or_its_compact_file() {
         // The OS still offers this process 11 GiB, but a game holds all but 2 GiB of the card.
-        let squeezed = Some(VideoMemory {
+        let held = VideoMemory {
             budget: 11 * GIB,
             used: 0,
             adapter_free: Some(2 * GIB),
-        });
-        assert_eq!(squeezed.unwrap().free(), 2 * GIB);
-        let got = one(squeezed, TURBO, None);
+        };
+        assert_eq!(held.free(), 2 * GIB);
+        let got = one(Some(held), TURBO, None);
         assert_eq!((got.device, got.twin), (None, false));
         let note = got.note().unwrap();
         assert!(
@@ -495,19 +495,19 @@ mod tests {
             "{note}"
         );
         // Its compact file (about 1.2e9 bytes with the margin) still fits in what is left.
-        let got = one(squeezed, TURBO, Some(TURBO_Q5));
+        let got = one(Some(held), TURBO, Some(TURBO_Q5));
         assert_eq!((got.device, got.twin), (Some(0), true));
         // The card is empty again: a free card does not lower the OS's own offer.
-        let roomy = Some(VideoMemory {
+        let roomy = VideoMemory {
             adapter_free: Some(12 * GIB),
-            ..squeezed.unwrap()
-        });
-        assert_eq!(one(roomy, TURBO, None).device, Some(0));
-        let squeezed_by_the_os = Some(VideoMemory {
+            ..held
+        };
+        assert_eq!(one(Some(roomy), TURBO, None).device, Some(0));
+        let squeezed_by_the_os = VideoMemory {
             budget: GIB,
-            ..roomy.unwrap()
-        });
-        assert_eq!(one(squeezed_by_the_os, TURBO, None).device, None);
+            ..roomy
+        };
+        assert_eq!(one(Some(squeezed_by_the_os), TURBO, None).device, None);
     }
 
     #[test]
