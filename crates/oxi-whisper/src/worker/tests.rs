@@ -462,6 +462,25 @@ mod hung {
         );
     }
 
+    #[test]
+    fn a_child_that_stopped_reading_is_killed_and_the_frame_write_ends() {
+        let child = stand_in(&loaded_frame());
+        let pid = child.id();
+        let mut client = load_stand_in(child);
+        client.write_wait = SECS;
+        // Far more than a pipe holds, and the stand-in never reads its input.
+        let samples = vec![0.0; 1 << 20];
+        let started = Instant::now();
+        let out = client.transcribe(&samples, Language::EN, "", &mut |_| {}, None);
+        assert!(
+            matches!(&out, Err(Error::Worker(m)) if m.contains("stopped reading")),
+            "{out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(!client.is_alive());
+        assert!(!running(pid), "the child that stopped reading is killed");
+    }
+
     /// A child that answers the load and then exits.
     fn loaded_frame() -> Vec<u8> {
         frame(
@@ -528,7 +547,7 @@ mod hung {
 /// and is told the model is not on a GPU while none is loaded.
 #[test]
 fn the_after_reply_hook_runs_once_per_reply() {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     static GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let run = |id| Request::Transcribe {
         id,

@@ -25,7 +25,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -66,6 +66,28 @@ const GPU_STOP_WAIT: Duration = Duration::from_secs(30);
 /// disk and a driver that compiles its shaders both count.
 const LOAD_WAIT: Duration = Duration::from_secs(60);
 const LOAD_WAIT_PER_GIB: Duration = Duration::from_secs(20);
+/// A Transcribe frame whose pipe takes no byte for this long means the child stopped reading (it
+/// is suspended by a debugger or a tool, or hung): it is killed. A child that reads at all, even
+/// slowly, keeps resetting the wait.
+const WRITE_STALL: Duration = Duration::from_secs(30);
+
+/// A writer that counts what went into `inner`, so a watcher can tell a slow pipe from a stopped one.
+struct Counted<'a, W> {
+    inner: &'a mut W,
+    bytes: &'a AtomicUsize,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
@@ -761,6 +783,8 @@ pub struct Client {
     dead: bool,
     /// How long a Cancel may go unanswered; `None` waits for the answer however long it takes.
     stop_wait: Option<Duration>,
+    /// How long a Transcribe frame may go without a byte taken by the child ([`WRITE_STALL`]).
+    write_wait: Duration,
 }
 
 /// A recording of `samples` is more than the frame limit holds (the 120-minute cap).
@@ -823,6 +847,7 @@ impl Client {
             last_run: 0,
             dead: false,
             stop_wait,
+            write_wait: WRITE_STALL,
         };
         client.send(&Request::Load {
             path: path.to_owned(),
@@ -883,6 +908,43 @@ impl Client {
         request.write_to(input).map_err(|e| worker_error(&e))
     }
 
+    /// [`Client::send`] for a Transcribe, whose frame can fill the pipe: a write to a child that
+    /// stopped reading blocks and cannot see a cancel, so it runs on a helper thread and the child
+    /// is killed (which breaks the pipe and ends the write) after [`Client::write_wait`] with no byte taken.
+    fn send_run(&mut self, request: &Request<'_>) -> Result<(), Error> {
+        let input = self.input.as_mut().ok_or_else(|| worker_error(&ended()))?;
+        let (child, wait) = (&mut self.child, self.write_wait);
+        let sent = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let sent = &sent;
+            scope.spawn(move || {
+                let mut out = Counted {
+                    inner: input,
+                    bytes: sent,
+                };
+                let _ = done.send(request.write_to(&mut out));
+            });
+            let (mut seen, mut since) = (0, Instant::now());
+            loop {
+                match result.recv_timeout(POLL) {
+                    Ok(written) => return written.map_err(|e| worker_error(&e)),
+                    Err(RecvTimeoutError::Disconnected) => return Err(worker_error(&ended())),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                let now = sent.load(Ordering::Relaxed);
+                if now != seen {
+                    (seen, since) = (now, Instant::now());
+                } else if since.elapsed() > wait {
+                    let _ = child.kill();
+                    return Err(Error::Worker(
+                        "the speech engine stopped reading its input".into(),
+                    ));
+                }
+            }
+        })
+    }
+
     /// As [`Engine::set_advanced`]; a dead child shows at the next run.
     pub fn set_advanced(&mut self, adv: &Advanced) {
         let _ = self.send(&Request::SetAdvanced(adv.clone()));
@@ -920,7 +982,7 @@ impl Client {
         }
         self.last_run = self.last_run.wrapping_add(1).max(1);
         let id = self.last_run;
-        self.send(&Request::Transcribe {
+        self.send_run(&Request::Transcribe {
             id,
             language,
             prompt: prompt.to_owned(),
