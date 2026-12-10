@@ -140,6 +140,10 @@ pub fn pin_stack_top() {
 }
 
 #[inline(never)]
+#[allow(
+    clippy::large_stack_arrays,
+    reason = "touching these bytes is the point: it commits the stack range before it is locked"
+)]
 fn commit_stack() {
     let mut pad = [0u8; STACK_TOP];
     pad[0] = 1;
@@ -174,7 +178,7 @@ mod tests {
         let mut r = vec![(0x3000, 0x4000)];
         insert(&mut r, 0x1000, 0x2000);
         insert(&mut r, 0x4000, 0x5000);
-        insert(&mut r, 0x1800 & !0xfff, 0x2000);
+        insert(&mut r, 0x1000, 0x2000);
         assert_eq!(r, [(0x1000, 0x2000), (0x3000, 0x5000)]);
     }
 }
