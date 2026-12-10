@@ -28,6 +28,7 @@ API docs read on 2026-12-10:
 """
 
 import base64
+import http.client
 import json
 import re
 import sys
@@ -43,6 +44,8 @@ UA = "oxi-bench/1"
 GEMINI_MODEL = "gemini-3.5-transcribe"
 # Past this many attempts at one file the engine gives up on it (not on the engine).
 RETRIES = 6
+# A Retry-After longer than this is a quota that resets later, not a wait worth sitting out.
+MAX_WAIT = 120
 
 
 class Stop(Exception):
@@ -68,8 +71,13 @@ def call(req: urllib.request.Request, timeout: int = 120) -> bytes:
             raise Stop(f"HTTP {e.code}") from None
         if e.code == 429 or e.code >= 500:
             wait = float(e.headers.get("Retry-After") or 0)
+            if wait > MAX_WAIT:
+                raise Stop(f"HTTP {e.code}, retry after {wait:.0f} s") from None
             raise Retry(wait) from None
         raise RuntimeError(f"HTTP {e.code}") from None
+    except (OSError, http.client.HTTPException):
+        # A dropped connection, a reset or a cut body (RemoteDisconnected, IncompleteRead, timeouts).
+        raise Retry(0) from None
 
 
 def post_json(url: str, body: dict, headers: dict) -> dict:
@@ -153,37 +161,41 @@ def run_engine(name: str, keys: list[str], ids: list[str], history: Path, out: P
     keys = [k for k in keys if k]
     ki = 0
     stopped = "no key" if not keys else ""
-    for rid in ids:
-        dest = out / f"{rid.replace('/', '_')}.{name}.txt"
-        if dest.exists():
-            cached += 1
-            continue
-        if stopped:
-            break
-        wav = (history / f"{rid}.wav").read_bytes()
-        last = ""
-        for attempt in range(RETRIES):
-            try:
-                text = fn(keys[ki], wav)
-                dest.write_text(text, "utf-8", newline="")
-                sent += 1
+    try:
+        for rid in ids:
+            dest = out / f"{rid.replace('/', '_')}.{name}.txt"
+            if dest.exists():
+                cached += 1
+                continue
+            if stopped:
                 break
-            except Stop as e:
-                ki += 1
-                if ki >= len(keys):
-                    stopped = str(e)
+            wav = (history / f"{rid}.wav").read_bytes()
+            last, attempt = "", 0
+            while attempt < RETRIES:
+                try:
+                    text = fn(keys[ki], wav)
+                    dest.write_text(text, "utf-8", newline="")
+                    sent += 1
                     break
-            except Retry as e:
-                time.sleep(max(e.wait, 2 ** attempt))
-            except (RuntimeError, urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as e:
-                # A transient network or shape error: wait and try the same file again.
-                last = type(e).__name__ + (f" {e}" if isinstance(e, RuntimeError) else "")
-                time.sleep(2 ** attempt)
-        else:
-            failed += 1
-            log.append(f"{name}: {rid}: gave up after {RETRIES} tries {last}".strip())
-    log.append(f"{name}: sent {sent}, cached {cached}, failed {failed}"
-               + (f", STOPPED ({stopped}) at {cached + sent + failed} of {len(ids)}" if stopped else ""))
+                except Stop as e:
+                    ki += 1
+                    if ki >= len(keys):
+                        stopped = str(e)
+                        break
+                    continue  # the next key starts with all its attempts
+                except Retry as e:
+                    time.sleep(max(e.wait, 2 ** attempt))
+                except (RuntimeError, OSError, http.client.HTTPException, KeyError, IndexError, ValueError) as e:
+                    # A transient network or shape error: wait and try the same file again.
+                    last = type(e).__name__ + (f" {e}" if isinstance(e, RuntimeError) else "")
+                    time.sleep(2 ** attempt)
+                attempt += 1
+            else:
+                failed += 1
+                log.append(f"{name}: {rid}: gave up after {RETRIES} tries {last}".strip())
+    finally:
+        log.append(f"{name}: sent {sent}, cached {cached}, failed {failed}"
+                   + (f", STOPPED ({stopped}) at {cached + sent + failed} of {len(ids)}" if stopped else ""))
 
 
 def main(argv: list[str]) -> None:

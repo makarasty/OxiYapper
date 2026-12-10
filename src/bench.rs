@@ -201,14 +201,25 @@ fn parse_args(args: &[String]) -> Result<Args> {
     if (!bands.is_empty() || ids.is_some()) && !history {
         bail!("--bands and --ids need --history\n{USAGE}");
     }
-    if (engine_texts.is_some() || !reference.is_empty() || !combos.is_empty()) && !consensus {
-        bail!("--engine-texts, --ref and --combos need --consensus\n{USAGE}");
+    if (ids.is_some() || engine_texts.is_some() || !reference.is_empty() || !combos.is_empty())
+        && !consensus
+    {
+        // Without it a `--ids` record has no stored text and every score would be against nothing.
+        bail!("--ids, --engine-texts, --ref and --combos need --consensus\n{USAGE}");
     }
     if !combos.is_empty() && reference.is_empty() {
         bail!("--combos needs --ref, or the combinations would vote in the reference\n{USAGE}");
     }
     if combos.iter().any(|c| c.len() < 2) {
         bail!("--combos is <engine>+<engine>[+...],...\n{USAGE}");
+    }
+    // Checked here, before a run of minutes, not when the table is made.
+    let distinct: std::collections::BTreeSet<&String> = reference.iter().collect();
+    if !reference.is_empty() && (reference.len() < 2 || distinct.len() != reference.len()) {
+        bail!("--ref needs at least two different engines, one vote is no consensus\n{USAGE}");
+    }
+    if let Some(n) = combos.iter().flatten().find(|n| distinct.contains(n)) {
+        bail!("--combos: {n:?} is a --ref voter, the combination would vote for itself\n{USAGE}");
     }
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
@@ -727,18 +738,54 @@ fn external_engines(dir: &Path, ids: &[String]) -> Result<Vec<(String, Vec<Vec<H
     Ok(out)
 }
 
+/// Adds the engines read from `--engine-texts` after the models; a name two engines share would
+/// give two rows with one name, so it is an error that names both sources.
+fn add_external(runs: &mut Runs, engines: Vec<(String, Vec<Vec<Heard>>)>) -> Result<()> {
+    for (name, words) in engines {
+        if runs.names.contains(&name) {
+            bail!("--engine-texts: engine {name:?} has the name of a model given in --models");
+        }
+        runs.names.push(name);
+        runs.words.push(words);
+        runs.times.push(Vec::new());
+    }
+    Ok(())
+}
+
+/// `--ref`: the engines of `names` become the reference voters.
+fn set_reference(runs: &mut Runs, names: &[String]) -> Result<()> {
+    runs.reference = names
+        .iter()
+        .map(|n| {
+            runs.names
+                .iter()
+                .position(|x| x == n)
+                .with_context(|| format!("--ref: no engine {n:?}"))
+        })
+        .collect::<Result<_>>()?;
+    Ok(())
+}
+
 /// The engine of each `combos` group: the ROVER of its members, named `a+b`, with the sum of the
 /// members' times per record (none when a member was not run here). A word with a confidence
-/// from every voter settles a tie, else the member that sorts first by name.
+/// from every voter settles a tie, else the member that sorts first by name. A member that is a
+/// `--ref` voter is an error: the combination would be scored against a reference holding it.
 fn add_combos(runs: &mut Runs, combos: &[Vec<String>]) -> Result<()> {
     for combo in combos {
         let mut members = combo
             .iter()
             .map(|n| {
-                runs.names
+                let at = runs
+                    .names
                     .iter()
                     .position(|x| x == n)
-                    .with_context(|| format!("--combos: no engine {n:?}"))
+                    .with_context(|| format!("--combos: no engine {n:?}"))?;
+                if runs.reference.contains(&at) {
+                    bail!(
+                        "--combos: {n:?} is a --ref voter, the combination would vote for itself"
+                    );
+                }
+                Ok(at)
             })
             .collect::<Result<Vec<usize>>>()?;
         members.sort_by(|&a, &b| runs.names[a].cmp(&runs.names[b]));
@@ -838,22 +885,9 @@ fn run_consensus(args: &Args, assets: &TextAssets) -> Result<()> {
         runs.times.push(times);
     }
     if let Some(dir) = &args.engine_texts {
-        for (name, words) in external_engines(dir, &ids)? {
-            runs.names.push(name);
-            runs.words.push(words);
-            runs.times.push(Vec::new());
-        }
+        add_external(&mut runs, external_engines(dir, &ids)?)?;
     }
-    runs.reference = args
-        .reference
-        .iter()
-        .map(|n| {
-            runs.names
-                .iter()
-                .position(|x| x == n)
-                .with_context(|| format!("--ref: no engine {n:?}"))
-        })
-        .collect::<Result<_>>()?;
+    set_reference(&mut runs, &args.reference)?;
     add_combos(&mut runs, &args.combos)?;
     for line in consensus_table(&runs) {
         println!("{line}");
@@ -1544,9 +1578,15 @@ mod tests {
         assert_eq!(a.combos, [["a", "b"].to_vec(), ["a", "b", "c"].to_vec()]);
         // Combinations would vote in the reference without `--ref`; a single engine is no combination.
         assert!(with(&["--combos", "a+b"]).is_err());
-        assert!(with(&["--ref", "x", "--combos", "a"]).is_err());
-        assert!(parse_args(&strs(&["d", "--model", "m", "--ref", "x"])).is_err());
-        assert!(parse_args(&strs(&["d", "--model", "m", "--ids", "i"])).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "a"]).is_err());
+        assert!(parse_args(&strs(&["d", "--model", "m", "--ref", "x,y"])).is_err());
+        // `--ids` alone would score every record against an empty reference.
+        assert!(parse_args(&strs(&["d", "--model", "m", "--history", "--ids", "i"])).is_err());
+        // One vote is no consensus, a name twice is one vote, a voter cannot be in a combination.
+        assert!(with(&["--ref", "x"]).is_err());
+        assert!(with(&["--ref", "x,x"]).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "x+b"]).is_err());
+        assert!(with(&["--ref", "x,y", "--combos", "a+b"]).is_ok());
     }
 
     #[test]
@@ -1556,27 +1596,107 @@ mod tests {
             &["x", "docker", "run"],
             &["x", "podman", "run"],
         );
-        let mut engines = runs_named(&[("a", one), ("b", two), ("c", odd), ("loc", odd)]);
-        engines.reference = vec![0, 1, 2];
-        add_combos(&mut engines, &[vec!["loc".to_owned(), "a".to_owned()]]).unwrap();
+        let mut engines = runs_named(&[
+            ("a", one),
+            ("b", two),
+            ("c", odd),
+            ("loc", odd),
+            ("loc2", odd),
+        ]);
+        set_reference(&mut engines, &strs(&["a", "b", "c"])).unwrap();
+        // A voter in a combination would be scored against a reference that holds it.
+        let voter = add_combos(&mut engines, &[vec!["loc".to_owned(), "a".to_owned()]]);
+        assert!(voter.unwrap_err().to_string().contains("--ref voter"));
+        add_combos(&mut engines, &[vec!["loc".to_owned(), "loc2".to_owned()]]).unwrap();
         let t = consensus_table(&engines);
         assert!(
             t[0].contains("ROVER of a, b, c (the scored one left out)"),
             "{}",
             t[0]
         );
-        // `loc` is no voter: it is scored against a, b, c and is wrong once; a is scored against b, c.
+        // `loc` is no voter: it is scored against a, b, c and is wrong once.
         assert!(
             row(&t, "loc").contains("\t33.33\t1/0/0\t"),
             "{}",
             row(&t, "loc")
         );
-        // The combination of loc and a is a tie where the two differ; times are summed per record (one record here: 10 + 10).
+        // Times are summed per record (one record here: 10 + 10).
         assert!(
-            row(&t, "a+loc").ends_with("\t20\t20"),
+            row(&t, "loc+loc2").ends_with("\t20\t20"),
             "{}",
-            row(&t, "a+loc")
+            row(&t, "loc+loc2")
         );
+        assert!(set_reference(&mut engines, &strs(&["a", "nobody"])).is_err());
+    }
+
+    #[test]
+    fn an_external_engine_with_the_name_of_a_model_is_an_error() {
+        let one: &[&str] = &["a"];
+        let mut engines = runs_named(&[("turbo", one)]);
+        let heard = |t: &str| vec![rover::heard(t)];
+        add_external(&mut engines, vec![("cloud".to_owned(), heard("a"))]).unwrap();
+        assert_eq!(engines.names, ["turbo", "cloud"]);
+        let e = add_external(&mut engines, vec![("turbo".to_owned(), heard("a"))]).unwrap_err();
+        assert!(e.to_string().contains("\"turbo\""), "{e}");
+    }
+
+    /// A folder under the system temp dir that is removed when the test ends, even by a panic.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oxi-bench-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn engine_texts_are_found_by_file_name_and_a_short_engine_is_left_out() {
+        let dir = Scratch::new("engines");
+        let ids = strs(&["2026-11-13/134501-123", "2026-11-14/090000-001"]);
+        for (file, text) in [
+            ("2026-11-13_134501-123.cloud.txt", "Hello, World"),
+            ("2026-11-14_090000-001.cloud.txt", "again"),
+            ("2026-11-13_134501-123.local-a.txt", "hello"),
+            // `local-a` has no text for the second id; another record's file is no help.
+            ("2026-11-15_000000-000.local-a.txt", "x"),
+            ("notes.txt", "x"),
+        ] {
+            fs::write(dir.0.join(file), text).unwrap();
+        }
+        let found = external_engines(&dir.0, &ids).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "cloud");
+        let words: Vec<Vec<&str>> = found[0]
+            .1
+            .iter()
+            .map(|r| r.iter().map(|h| h.word.as_str()).collect())
+            .collect();
+        assert_eq!(words, [vec!["hello", "world"], vec!["again"]]);
+    }
+
+    #[test]
+    fn records_by_id_keep_the_order_and_a_missing_wav_is_an_error() {
+        let dir = Scratch::new("records");
+        let day = dir.0.join("2026-11-13");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("a.wav"), b"").unwrap();
+        fs::write(day.join("b.wav"), b"").unwrap();
+        let ids = dir.0.join("ids.txt");
+        fs::write(&ids, "2026-11-13/b\n\n 2026-11-13/a \n").unwrap();
+        let got = records_by_id(&dir.0, &ids).unwrap();
+        let order: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(order, ["2026-11-13/b", "2026-11-13/a"]);
+        fs::write(&ids, "2026-11-13/a\n2026-11-13/gone\n").unwrap();
+        let e = records_by_id(&dir.0, &ids).unwrap_err();
+        assert!(e.to_string().contains("gone.wav"), "{e}");
     }
 
     #[test]

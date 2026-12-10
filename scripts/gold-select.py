@@ -32,8 +32,10 @@ def records(root: Path):
                 text = txt.read_text("utf-8")
             except (OSError, ValueError):
                 continue
-            if m.get("status") == "done" and text.strip() and wav.is_file():
-                yield f"{day.name}/{meta.stem}", int(m["duration_ms"]), text
+            # A json without a length is skipped, as bench.rs skips a meta it cannot read.
+            ms = m.get("duration_ms")
+            if m.get("status") == "done" and isinstance(ms, int) and text.strip() and wav.is_file():
+                yield f"{day.name}/{meta.stem}", ms, text
 
 
 def latin_words(text: str) -> int:
