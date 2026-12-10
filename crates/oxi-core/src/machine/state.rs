@@ -277,6 +277,10 @@ impl State {
         r.started + (self.cfg.max_recording - self.cfg.warn_before)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one match arm per Event, each calling a method; the count grows with the enum"
+    )]
     pub(super) fn handle(&mut self, event: Event, now: Millis) -> Effects {
         let mut fx = Effects::new();
         self.end_tap(now, &mut fx);
@@ -352,7 +356,7 @@ impl State {
                 self.model_for = Some(self.cfg.model.clone());
             }
             Event::ModelDropped => self.model_dropped(&mut fx),
-            Event::GraphicsMemoryLow => self.unload_when_idle |= self.model == ModelStatus::Loaded,
+            Event::GraphicsMemoryLow => self.memory_low(),
             Event::ModelFailed(_) if self.stale_load() => {
                 // A model no longer selected failed: nothing to tell, the new one may load.
                 self.model = ModelStatus::Unloaded;
@@ -928,6 +932,11 @@ impl State {
         if self.idle_unload_at.is_some_and(|t| now >= t) && self.unloadable() {
             self.unload(fx);
         }
+    }
+
+    /// The OS cut the graphics memory budget: free the model once idle, if one is loaded.
+    fn memory_low(&mut self) {
+        self.unload_when_idle |= self.model == ModelStatus::Loaded;
     }
 
     fn unloadable(&self) -> bool {
