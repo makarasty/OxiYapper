@@ -558,6 +558,8 @@ impl Ctx {
         }
         if let Some((id, _)) = session.settings {
             self.pushes.release(id);
+            // The window's pushes, searches and device lists were the last big users of the heap.
+            super::trim::soon();
         }
     }
 

@@ -112,6 +112,16 @@ impl Chord {
         })
     }
 
+    /// Address and byte length of the heap buffer `is_held` reads, for a platform that keeps the
+    /// pages a key hook touches resident. Moves when the chord is replaced.
+    #[must_use]
+    pub fn buffer_span(&self) -> (usize, usize) {
+        (
+            self.parts.as_ptr() as usize,
+            size_of_val(self.parts.as_slice()),
+        )
+    }
+
     /// Whether `key` is one of the chord's keys (either side for a modifier).
     pub(super) fn contains(&self, key: Key) -> bool {
         self.parts.contains(&Part::of(key))

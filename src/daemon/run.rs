@@ -25,7 +25,7 @@ use super::cmd::{ChordHook, Inbox, UiCmd, Workers};
 use super::coordinator::Coordinator;
 use super::ipc::{Pushes, Start, SystemHost};
 use super::ui::Ui;
-use super::{audio, history, io, ipc, paste, sound, update, watch, whisper};
+use super::{audio, history, io, ipc, paste, sound, trim, update, watch, whisper};
 use crate::log;
 
 /// How long the exit waits for the whisper worker. A model load cannot be cut and a run stops at
@@ -126,6 +126,11 @@ fn serve(layout: &oxi_core::paths::Layout, launch: Launch) -> anyhow::Result<()>
     );
     hook.set_esc_cancels(config.hotkey.esc_cancels);
     forward("hook-events", events_rx, inbox.clone(), Inbox::Event)?;
+
+    // Its loss only leaves the pages resident, so the daemon starts without it.
+    if let Err(e) = trim::spawn(phase.clone()) {
+        tracing::warn!(kind = ?e.kind(), "idle memory trim not started");
+    }
 
     let (audio_tx, audio_rx) = mpsc::channel();
     let (whisper_tx, whisper_rx) = mpsc::channel();
@@ -262,6 +267,7 @@ fn serve(layout: &oxi_core::paths::Layout, launch: Launch) -> anyhow::Result<()>
         });
     }
 
+    trim::soon();
     let mut ui = Ui::new(ui_rx, overlay, ui_config, waker.clone());
     let session = inbox.clone();
     tray.run(

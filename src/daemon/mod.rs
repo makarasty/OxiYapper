@@ -10,6 +10,7 @@ mod paste;
 mod run;
 mod sound;
 mod stats;
+mod trim;
 mod ui;
 mod update;
 mod watch;
