@@ -240,16 +240,6 @@ fn download_with(
 
 /// Redirects are followed by hand ([`fetch`]), so each hop passes the policy.
 fn agent(policy: &Policy) -> Agent {
-    // ureq is built without a TLS provider (Cargo.toml, `rustls`): ring is installed once, before
-    // the first request. Err only means one is already installed.
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    #[allow(
-        deprecated,
-        reason = "rustls 0.23.48 deprecates the ring provider only for lacking post-quantum key exchange, which a SHA256-pinned download does not need (docs/research/stack-2026-11.md)"
-    )]
-    PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
     Agent::new_with_config(
         Agent::config_builder()
             .user_agent(format!("{}/{}", oxi_core::APP_NAME, oxi_core::VERSION))
