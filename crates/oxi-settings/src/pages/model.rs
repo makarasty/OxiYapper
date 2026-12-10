@@ -171,6 +171,8 @@ pub fn bind(window: &AppWindow, ctx: &Ctx) {
     let p = Rc::clone(&page);
     s.on_load_at_start_toggled(move |on| p.load_at_start_toggled(on));
     let p = Rc::clone(&page);
+    s.on_while_speaking_toggled(move |on| p.while_speaking_toggled(on));
+    let p = Rc::clone(&page);
     s.on_memory_suggestion(move |apply| p.memory_suggestion(apply));
     let p = Rc::clone(&page);
     s.on_memory_recheck(move || p.memory_recheck());
@@ -358,6 +360,7 @@ impl PageState {
         let unload = (!model.unload_immediately).then_some(model.idle_unload_minutes);
         let path = model.custom_path.clone();
         s.set_load_at_start(model.preload_at_start);
+        s.set_while_speaking(model.transcribe_while_speaking);
         drop(file);
         self.push_memory_tip(s);
         let (labels, values) = unload_rows(unload);
@@ -1250,6 +1253,16 @@ impl PageState {
         self.ctx.config.borrow_mut().config.model.preload_at_start = on;
         report(&self.window, self.ctx.save());
         self.state(|s| self.push_memory_tip(s));
+    }
+
+    fn while_speaking_toggled(&self, on: bool) {
+        self.ctx
+            .config
+            .borrow_mut()
+            .config
+            .model
+            .transcribe_while_speaking = on;
+        report(&self.window, self.ctx.save());
     }
 
     /// The Home stats rows; none when the file is missing or unreadable (then no suggestion).

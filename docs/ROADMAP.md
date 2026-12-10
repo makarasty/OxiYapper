@@ -157,6 +157,7 @@ Done when: the rule's tests pass; on this machine a forced small budget picks th
 ### R7.3 - Transcribe while speaking
 Pieces cut at pauses go to the worker during the recording; key-up waits only for the last piece. earshot 2.0 replaces 1.2 here (its VAD is the cutter). Scored on the consensus set against whole-clip decoding.
 Done when: the bench shows key-up delay and word errors for both; it is on by default only if the word errors are not worse.
+Status 2026-12-10: built behind "Transcribe while I speak" (Model > Speed), off by default: on the owner's History every piece rule that cut anything changed words against whole-clip decoding (against the three-model consensus turbo +1..+17, podlodka +2..+15 word errors of about 1540; key-up p95 moved only with 500 ms pauses), two runs identical (`docs/research/bench-2026-12-10-streaming.md`). earshot 2.0 is in. Open: a rule that changes no words (see FINDINGS-OPEN).
 
 ### R7.4 - Dependencies and legacy
 Lockfile update, one decoder where two do the same job, MSRV, build warnings, the open test findings.

@@ -488,3 +488,21 @@ fn a_phrase_two_voice_commands_share_is_a_conflict_and_is_dropped_from_the_later
     assert_eq!(file.config.text.voice.delete_last.phrases, ["delete that"]);
     assert_eq!(file.warnings.len(), 1, "{:?}", file.warnings);
 }
+
+#[test]
+fn config_transcribe_while_speaking_loads_old_files_and_round_trips() {
+    let old = ConfigFile::parse(OLD).unwrap();
+    assert_eq!(
+        old.config.model.transcribe_while_speaking,
+        TRANSCRIBE_WHILE_SPEAKING
+    );
+    let text = "[model]\nid = \"turbo\"\ntranscribe_while_speaking = false\nmine = 1\n";
+    let mut file = ConfigFile::parse(text).unwrap();
+    assert!(!file.config.model.transcribe_while_speaking);
+    file.config.model.transcribe_while_speaking = true;
+    let out = file.to_toml_string().unwrap();
+    assert!(out.contains("mine = 1"), "unknown key kept: {out}");
+    let back = ConfigFile::parse(&out).unwrap();
+    assert!(back.config.model.transcribe_while_speaking);
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+}

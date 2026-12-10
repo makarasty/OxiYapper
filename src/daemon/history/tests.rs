@@ -704,7 +704,9 @@ fn a_failed_merged_save_keeps_the_carried_part_as_failed() {
     let blocked = dir.join("2026-11-08");
     fs::write(&blocked, "not a folder").unwrap();
     assert!(handle(merged_save(None, &first), &dir, clock(), &ctx).is_some());
-    assert!(first.is_file(), "the carried part stays");
+    // Not `first.is_file()`: the spool's writer thread may not have made the file yet, and
+    // nothing has joined it. The status check below proves the file was kept.
+    assert!(spool_busy(&first), "the carried part stays");
     fs::remove_file(&blocked).unwrap();
     assert!(spool_take(&second)); // out of the way: only the carried part is looked at
     handle(HistoryCmd::Config(cfg(true)), &dir, clock(), &ctx);

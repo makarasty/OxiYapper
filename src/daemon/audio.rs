@@ -100,6 +100,11 @@ fn run_in<'s, C: Capture + Send + 'static>(
                             let _ = direct.send(Inbox::Capture { session, event });
                             return;
                         }
+                        // Straight on as well: whisper starts on it while the person speaks.
+                        CaptureEvent::Piece(samples) => {
+                            let _ = direct.send(Inbox::Piece { session, samples });
+                            return;
+                        }
                     };
                     say(queue.as_ref(), &direct, Inbox::Capture { session, event });
                 });
@@ -171,12 +176,16 @@ fn end<C: Capture>(capture: Option<C>, job: Option<JobId>, inbox: &Sender<Inbox>
             spool,
             trim,
             stats,
+            pieces,
+            tail,
         }) => Inbox::JobAudio {
             job,
             samples,
             spool,
             voiced_ms: Stats::voiced_time(trim, &stats).0,
             levels: Some(stats.levels),
+            pieces,
+            tail,
         },
         Err(why) => Inbox::Event(Event::JobAudioEmpty { job, why }),
     };

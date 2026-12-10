@@ -54,7 +54,7 @@ impl LevelMeter {
 }
 
 /// Something the daemon must react to while capture runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CaptureEvent {
     /// The device went away mid-stream (USB unplug). What was captured is kept; `finish` still works.
     DeviceLost,
@@ -64,6 +64,9 @@ pub enum CaptureEvent {
     /// The user started speaking ([`oxi_core::audio::Pipeline::speech_started`]); sent once, by
     /// the drain thread, as soon as it knows.
     SpeechHeard,
+    /// A finished piece of the recording ([`oxi_core::audio::Pipeline::take_piece`]), when
+    /// `Audio::pieces` is set: the pieces in order, then the job's tail, are the trimmed clip.
+    Piece(Vec<f32>),
 }
 
 #[derive(Debug, Error)]
@@ -107,6 +110,10 @@ pub struct Recorded {
     /// What the speech gate did, and where the voice sits; for the log.
     pub trim: Trim,
     pub stats: EdgeStats,
+    /// [`CaptureEvent::Piece`]s sent, and then the rest of the clip after them
+    /// ([`oxi_core::audio::Finished::tail`]); `None` when no piece went out.
+    pub pieces: usize,
+    pub tail: Option<Vec<f32>>,
 }
 
 /// One microphone recording: open on key-down, [`Capture::finish`] on key-up.

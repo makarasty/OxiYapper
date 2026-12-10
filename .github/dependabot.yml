@@ -4,10 +4,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # earshot 2 changes the speech model; held at 1.x until the trim is re-measured (Cargo.toml).
-    ignore:
-      - dependency-name: earshot
-        update-types: ["version-update:semver-major"]
     groups:
       cargo:
         patterns: ["*"]

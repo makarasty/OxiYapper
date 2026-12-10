@@ -23,7 +23,7 @@ oxi-platform.workspace = true # the child reads the graphics memory budget and w
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
-features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] # EmptyWorkingSet of the worker child (src/worker.rs)
+features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading"] # EmptyWorkingSet of the worker child, CancelSynchronousIo of a blocked frame write (src/worker.rs)
 
 [lints]
 workspace = true

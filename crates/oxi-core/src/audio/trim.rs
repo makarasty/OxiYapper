@@ -5,18 +5,20 @@ use earshot::Detector;
 use std::ops::Range;
 
 /// earshot takes exactly this many samples (16 ms at 16 kHz) per call.
-const VAD_FRAME: usize = 256;
-const VAD_FRAME_MS: u64 = VAD_FRAME as u64 * 1000 / SAMPLE_RATE as u64;
+pub(super) const VAD_FRAME: usize = 256;
+pub(super) const VAD_FRAME_MS: u64 = VAD_FRAME as u64 * 1000 / SAMPLE_RATE as u64;
 /// earshot keeps scoring voice after speech ends (its 48 ms window, 3 context frames, RNN state);
-/// this many frames at the end of each voiced run are not counted as speech. Measured on 200-600 ms
-/// 300 Hz tones, clean and over -50/-55 dBFS white noise, denoise off and on: the hold was 4-10
-/// frames, runs 17-19 frames for 200 ms and 24-30 for 300 ms. 6 puts 200 ms under [`MIN_VOICED`]
-/// and 300 ms over it, each by 2 frames; the full 10 would reject 300 ms of clean speech.
-const HOLD_FRAMES: usize = 6;
+/// this many frames at the end of each voiced run are not counted as speech. earshot 1.2 had 6,
+/// measured on 300 Hz tones (hold 4-10 frames). earshot 2.0 scores tones as silence, so it was
+/// re-measured against 1.2 on the owner's 743 History recordings (8951 s, 2026-12-10, numbers in
+/// docs/research/bench-2026-12-10-streaming.md): at 0.5 its run ends sit a median 1 frame earlier
+/// (p25 -2, p75 +1), its starts 0, so 6 - 1.
+pub(super) const HOLD_FRAMES: usize = 5;
 /// A voiced run this long (80 ms, the level detector's hold) means the user is speaking.
 pub(super) const SPEECH_FRAMES: usize = 5;
 
-/// Score at or above this counts as voice; `normal` is earshot's suggested default.
+/// Score at or above this counts as voice; `normal` is earshot's own voice/silence line. Kept for
+/// 2.0: on the same 743 recordings its voiced time is 99-102 % of 1.2's at each of the three.
 fn threshold(sensitivity: VadSensitivity) -> f32 {
     match sensitivity {
         VadSensitivity::Low => 0.65,
@@ -58,13 +60,13 @@ impl Gate {
     /// Score the whole frames of `stream` (all 16 kHz output so far) not yet scored.
     pub(super) fn feed(&mut self, stream: &[f32]) {
         for frame in stream[self.frames * VAD_FRAME..].as_chunks::<VAD_FRAME>().0 {
-            let score = self.detector.predict_f32(frame);
+            let score = self.detector.predict(&frame[..]).as_f32();
             self.observe(score);
         }
     }
 
     /// Count one frame earshot scored `score`.
-    fn observe(&mut self, score: f32) {
+    pub(super) fn observe(&mut self, score: f32) {
         if score >= self.threshold {
             let first = self.voiced.map_or(self.frames, |(first, _)| first);
             self.voiced = Some((first, self.frames));
@@ -79,6 +81,13 @@ impl Gate {
             self.run = 0;
         }
         self.frames += 1;
+    }
+
+    /// What [`super::pieces::Splitter::poll`] reads: the first voiced frame, the finished runs,
+    /// the start of the run still going and the frames scored.
+    pub(super) fn state(&self) -> (Option<usize>, &[Range<usize>], Option<usize>, usize) {
+        let pending = (self.run > 0).then(|| self.frames - self.run);
+        (self.voiced.map(|v| v.0), &self.runs, pending, self.frames)
     }
 
     /// True once any frame scored as voice, however short the run.
@@ -170,6 +179,6 @@ mod tests {
         scores(&mut gate, 0.9, 4); // a blip shorter than the hold: no run
         scores(&mut gate, 0.0, 5);
         scores(&mut gate, 0.9, 10); // still voiced at the end
-        assert_eq!(gate.runs(), [2..16, 61..71]);
+        assert_eq!(gate.runs(), [2..17, 61..71]);
     }
 }
