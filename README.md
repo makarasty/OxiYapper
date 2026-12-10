@@ -105,7 +105,46 @@ All are downloaded from Hugging Face inside the app. You can also use your own w
 | Whisper small | 0.49 GB | 0.9 GB | 99 | Fastest | A PC without a graphics card; less accurate |
 | Whisper base | 0.15 GB | 0.4 GB | 99 | Fastest | A weak PC; the least accurate |
 
-"Memory to run" is graphics memory on a graphics card, or system memory on the processor. Model > Speed > **Run the model on** picks the device (Auto, processor, or a listed graphics card).
+"Memory to run" is graphics memory on a graphics card, or system memory on the processor. Model > Speed > **Run the model on** picks the device (Auto, processor, or a listed graphics card). Auto looks at how much graphics memory is free right before each load (a game may hold most of it): it loads on the graphics card when the model fits, the compact file when only that fits and is downloaded, and the processor otherwise, and says which in the overlay. When the memory frees up again, the model moves back to the card at its next load.
+
+## Measured
+
+Every number here comes from a script in this repository and can be rerun. The machine: Windows 11, RTX 4070 SUPER (12 GB), 32 GB RAM, busy with other work during the runs. Details, spread and limits are in the linked files.
+
+**Memory while waiting for the hotkey.** OxiYapper sits in the tray all day, so this is what it costs you most of the time. Whisper runs in a separate process that exists only while a model is loaded and quits after the idle timeout (5 minutes by default), taking its memory and the graphics driver with it.
+
+| OxiYapper, idle in the tray | 2026-11-30 build | now | |
+|---|---|---|---|
+| Task Manager "Memory" (private working set) | 3.3 MB | **0.9 MB** | -73 % |
+| the same after a model was loaded and unloaded | 3.8 MB | **0.9 MB** | -76 % |
+| processor time over a minute | 0 ms | 0 ms | |
+| model load (turbo, process start to ready) | 1.30 s | 1.29 s | same |
+| 11 s clip, request to text (turbo, warm, graphics card) | 378 ms | 377 ms | same |
+| graphics memory while turbo is loaded | 1821 MB | 1821 MB | same |
+
+Median of 3 runs of each build, one after the other in the same hour. Reproduce with [`scripts/bench-footprint.ps1`](scripts/bench-footprint.ps1) (command and all metrics: [docs/research/bench-2026-12-10-footprint.md](docs/research/bench-2026-12-10-footprint.md)).
+
+**Which model writes Russian dictation best.** 84 real dictations (21 minutes, Russian with English terms, 3,300 scored words), scored by word error rate (WER, lower is better) against the agreement of engines that are not the scored model. Reference "cloud": AssemblyAI, Deepgram and Groq. Reference "no Whisper": AssemblyAI, Deepgram and NVIDIA Parakeet, so no Whisper model votes.
+
+| Model | WER, cloud reference | WER, no-Whisper reference | Decode time, median clip | Graphics memory |
+|---|---|---|---|---|
+| Whisper large-v3 Russian (podlodka) | 5.23 % | **5.85 %** | 1.3 s | 3.5 GB |
+| Whisper Russian compact | 5.26 % | 5.94 % | 1.1 s | 2.1 GB |
+| Whisper large-v3 turbo | 5.35 % | 6.24 % | **0.41 s** | 1.8 GB |
+| Whisper turbo compact | 5.35 % | 6.33 % | **0.38 s** | **0.8 GB** |
+| Whisper large-v3 | 5.11 % | 6.93 % | 1.3 s | 3.5 GB |
+
+What this shows: the Russian model makes the fewest errors when no Whisper model is in the reference; turbo is about 3 times faster and close behind; the compact files lose nothing measurable at about half the graphics memory. large-v3 looks best only against the cloud reference, which contains Groq's copy of large-v3 itself. The recordings are the developer's own and are not published, so the exact figures cannot be rerun by others, but the method can be run on yours: the app's Test page compares models on your own History, and the full bench, scripts and every table are in [docs/research/bench-2026-12-10-quality.md](docs/research/bench-2026-12-10-quality.md).
+
+**Other local dictation apps for Windows.** Facts from their own repositories and pages on 2026-12-10; none of these apps was installed or measured here, and none of them publishes an idle memory figure, so there is no memory comparison.
+
+| App | Recognition | Graphics card on Windows | Built with | Model freed when idle |
+|---|---|---|---|---|
+| OxiYapper | local, whisper.cpp | Vulkan (any vendor), Auto by free memory | Rust + Slint | yes, the whole process exits (5 min default) |
+| [Handy](https://github.com/cjpais/Handy) | local, whisper.cpp (transcribe-cpp), Parakeet | Vulkan | Tauri | yes, 5 min default ([settings.rs](https://github.com/cjpais/Handy/blob/main/src-tauri/src/settings.rs)) |
+| [Buzz](https://github.com/chidiwilliams/buzz) | local, whisper.cpp / faster-whisper; or OpenAI API | CUDA, Vulkan | Python + Qt | not stated; a file and live transcriber, no dictation hotkey |
+| [OpenWhispr](https://github.com/OpenWhispr/openwhispr) | local whisper.cpp / Parakeet, or cloud | Vulkan, CUDA | Electron | not stated |
+| [WhisperWriter](https://github.com/savbell/whisper-writer) | local faster-whisper, or OpenAI API | CUDA only | Python + Qt | no, loaded at start ([main.py](https://github.com/savbell/whisper-writer/blob/main/src/main.py)) |
 
 ## System requirements
 

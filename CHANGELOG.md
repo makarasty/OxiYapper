@@ -8,6 +8,8 @@ All notable changes to OxiYapper are listed here. The format follows [Keep a Cha
 
 - First-run setup wizard: Welcome, Model, Hotkey, Microphone, Try it; skip at any time, open again with System > General > Run setup again.
 - Packaging: the Windows zip now holds the C++ runtime DLLs next to the exe and starts on a clean Windows; a bare `OxiYapper-<version>-windows-x64.exe` is released too, with `SHA256SUMS` and build provenance. Every green commit on `main` becomes an automatic pre-release, and only the newest release is kept.
+- Model > Speed > "Transcribe while I speak", off by default: pieces cut at pauses are transcribed during the recording. Off because on real dictations it changed words against transcribing the whole clip.
+- The README has a Measured section: idle memory before and after, the model ranking on real Russian dictation, and facts about other local dictation apps, each with how to reproduce it.
 - Vulkan is loaded on demand: without a Vulkan driver the exe still starts and runs the model on the CPU. A CPU with AVX2 is required.
 - Self-update: once a day (and on Check now in System > Updates) OxiYapper looks for a newer release on GitHub, pre-releases included; with "Install updates automatically" on (default) it downloads the exe, checks it against `SHA256SUMS`, swaps it in when you are not dictating and restarts. A read-only folder or the switch off offers the download page instead.
 
@@ -15,6 +17,8 @@ All notable changes to OxiYapper are listed here. The format follows [Keep a Cha
 
 - Whisper runs in a child process of the same exe that ends when the model unloads, so the tray app returns to its idle size (no Vulkan loader or GPU driver left in it), and a GPU failure no longer takes down the hotkey. The settings window's GPU list comes from a short-lived child too.
 - The idle app gives its own memory pages back to Windows five seconds after start-up, a dictation, a model unload or a closed settings window: Task Manager's Memory for it falls from about 3.2 MB to about 1 MB.
+- Run the model on: Auto now reads the free graphics memory before each load (a game may hold most of it) and loads on the graphics card, the compact file, or the processor, and says which; it never falls to the integrated card when a discrete one exists. When Windows reports the memory short while a model is loaded, the model is freed once you are not dictating, and it returns to the card when memory frees up. The memory readers live in the Whisper child, so the idle app does not load them.
+- Dependencies updated (`cargo update`, ureq 3.6, earshot 2.0 voice detection); Rust 1.95 is the minimum.
 - The dictation language is Auto by default; the Recommended mark in the model gallery follows it.
 - Windows 10 and 11 (64-bit) only. Linux and macOS archives are no longer released and the CUDA build is dropped; they may return once there is a way to test them.
 - The README covers the wizard, Auto, updates, the two network uses (model download and update check) and the new download files.

@@ -71,6 +71,33 @@ One run with sounds off (`baseline-sounds-off`): idle private WS 3.4 MB, commit 
 
 Full per-metric values: `tmp/footprint/results/baseline.md`, `baseline-summary.json` and `baseline-run1..3.json` (kept in the working tree, git-ignored).
 
+## Round 7 result, same command, same hour (R7.6)
+
+Both exes were run one after the other at 22:26-22:42 with the same command (`-Runs 3`, turbo, `jfk.wav`), so the machine state is the same for both; the morning baseline above had the processor at 91-100 % and is not comparable for times.
+
+- before: the 2026-11-30 release build, SHA-256 `E93365FEBD69...` (a copy of the owner's installed exe, label `baseline-rerun`);
+- after: `main` at `6fc2f0b` (round 7 merged: idle trim, graphics-memory placement, streaming off, dependency update), `cargo build --release --locked --features vulkan`, 102 529 024 bytes, SHA-256 `27CA3BA601D0...` (label `r7-final`). `dxgi.dll`, `pdh.dll` and `vulkan-1.dll` are delay-loaded (`llvm-readobj --coff-imports`).
+
+Median (min-max) over 3 runs.
+
+| metric | before | after | change |
+|---|---|---|---|
+| idle daemon, private working set (Task Manager "Memory") | 3.3 MB (3.3-3.4) | 0.9 MB (0.9-0.9) | -73 % |
+| idle daemon, commit | 6.1 MB (6.0-6.2) | 5.7 MB (5.7-5.8) | -0.4 MB |
+| idle daemon, working set with shared pages | 18.4 MB | 15.7 MB | -2.7 MB |
+| idle daemon, threads / modules | 23 / 51 | 25 / 46 | +2 threads (hook-event relay, trim), -5 modules |
+| idle processor time over 60 s | 0 ms | 0 ms | same |
+| daemon after the model unloads, private WS | 3.8 MB (3.8-3.9) | 0.9 MB (0.9-0.9) | -76 % |
+| preload, process start to `loaded` | 1297 ms (1293-1301) | 1293 ms (1292-1349) | same |
+| worker graphics memory (turbo) | 1821.3 MB | 1821.3 MB | same |
+| warm job, request to result (11 s clip) | 378 ms (374-378) | 377 ms (376-378) | same |
+| first job after an idle start (load + decode) | 1622 ms (1621-1624) | 1620 ms (1614-2184) | same |
+| worker exit after the pipe closed | 55.1 s | 55.1 s | same |
+
+So round 7 cut the idle memory to about a quarter and did not make loading or transcribing slower on a free graphics card. Not in this table: the first key press after a trim (no keyless path; R7.1 measured the hot paths apart: microphone open to first sample median 17.5 ms warm against 17.1 ms after a trim, best case 3.7 ms slower), and the full-card case of R7.2 (two other processes holding 10.5 of 12 GB on the RTX: the first R7.2 rule fell to the integrated card, 37 s per 11 s clip; Auto now loads the compact file on the card when it is on disk and fits, else runs on the processor as SPEC says and tells why; turbo on the processor took 89 s for the same clip on this busy box against 0.36 s on the free card, so on a loaded machine the compact file is the practical fallback).
+
+Reproduce: the two commands of the Method section with `-Exe <before exe> -Label baseline-rerun` and `-Exe <after exe> -Label r7-final`, one after the other.
+
 ## Against R6.2 (ROADMAP)
 
 | item | R6.2 (2026-11-30) | here | note |
