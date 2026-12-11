@@ -20,18 +20,39 @@ concurrency:
 jobs:
   version:
     # `branches` matches a fork's PR branch named main too: only pushes to this repository.
+    # A run whose only red job is an informational one (build-macos: no macOS runner for 15 min,
+    # five times on 2026-12-10) concludes `failure`; the gate is the run's ci-ok job, as
+    # docs/ARCHITECTURE.md section 14 says, read in the first step.
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       cargo_version: ${{ steps.version.outputs.cargo_version }}
       version: ${{ steps.version.outputs.version }}
-      skip: ${{ steps.version.outputs.skip }}
+      skip: ${{ steps.gate.outputs.skip || steps.version.outputs.skip }}
     steps:
+      - name: ci-ok passed in that run
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "ci-ok") | .conclusion')
+          if [ "$result" != "success" ]; then
+            echo "::notice::no pre-release: ci-ok is '${result:-missing}' in run $RUN attempt $ATTEMPT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.skip != 'true'
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
@@ -39,6 +60,7 @@ jobs:
       # updater would never offer it: skipped until Cargo.toml is bumped. So is a commit tagged as
       # a stable release (its release.yml run publishes it).
       - id: version
+        if: steps.gate.outputs.skip != 'true'
         shell: bash
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
