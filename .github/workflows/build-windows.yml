@@ -38,7 +38,7 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install Vulkan SDK
-        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         with:
           vulkan_version: 1.4.328.1
           install_runtime: true
