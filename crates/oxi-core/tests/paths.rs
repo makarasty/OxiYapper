@@ -63,7 +63,6 @@ fn file_locations_follow_the_table() {
         p("cfg/OxiYapper/config/dictionary.txt")
     );
     assert_eq!(l.replace_file(), p("cfg/OxiYapper/config/replace.txt"));
-    assert_eq!(l.state_file(), p("dat/OxiYapper/data/state.toml"));
     assert_eq!(l.models_dir(), p("dat/OxiYapper/data/models"));
     assert_eq!(l.history_dir(), p("dat/OxiYapper/data/history"));
 }
@@ -75,7 +74,7 @@ fn macos_config_and_data_share_a_dir_when_bases_match() {
         ..base()
     };
     let l = layout(Os::MacOs, &b, "id");
-    assert_eq!(l.config_file().parent(), l.state_file().parent());
+    assert_eq!(l.config_file().parent(), l.models_dir().parent());
 }
 
 #[test]

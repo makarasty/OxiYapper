@@ -12,7 +12,6 @@ pub const PORTABLE_MARKER: &str = "portable";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const DICTIONARY_FILE: &str = "dictionary.txt";
 pub const REPLACE_FILE: &str = "replace.txt";
-pub const STATE_FILE: &str = "state.toml";
 pub const MODELS_DIR: &str = "models";
 pub const HISTORY_DIR: &str = "history";
 /// Suffix of a file still being written; the rename that drops it makes the file whole.
@@ -65,7 +64,7 @@ pub struct BaseDirs {
 pub struct Layout {
     /// `config.toml`, `dictionary.txt`, `replace.txt`.
     pub config_dir: PathBuf,
-    /// `state.toml`, `models/`, `history/`.
+    /// `models/`, `history/`.
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
 }
@@ -79,9 +78,6 @@ impl Layout {
     }
     pub fn replace_file(&self) -> PathBuf {
         self.config_dir.join(REPLACE_FILE)
-    }
-    pub fn state_file(&self) -> PathBuf {
-        self.data_dir.join(STATE_FILE)
     }
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join(MODELS_DIR)
