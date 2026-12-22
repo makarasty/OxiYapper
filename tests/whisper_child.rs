@@ -3,6 +3,13 @@
 //! (as `crates/oxi-whisper/tests/transcribe.rs`); `OXI_JFK_WAV` adds a check of the words. No
 //! file is made: the clip is built in memory.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;

@@ -7,6 +7,12 @@
 //! a real daemon, and its hotkey is Ctrl+Shift+F13, never the default Ctrl+Win. The test holds
 //! the settings connection itself, so the second launch raises it instead of opening a window.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use std::fs;
