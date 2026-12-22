@@ -88,6 +88,7 @@ impl Rig {
         let phase = PhaseCell::default();
         let mut c = Coordinator::new(config, Vec::new(), workers, Rc::clone(&hook), phase.clone());
         c.foreground = Box::new(|| "notepad.exe".into());
+        c.job_wait = Box::new(|| None);
         let rig = Self {
             c,
             hook,
@@ -3477,4 +3478,55 @@ fn an_update_swap_runs_only_once_no_dictation_runs() {
     assert_eq!(ran.load(Ordering::SeqCst), 2, "once the paste is done");
     rig.c.handle(Inbox::CopyLastText, Millis(3100));
     assert_eq!(ran.load(Ordering::SeqCst), 2, "only once");
+}
+
+#[test]
+fn an_update_swap_waits_for_the_background_jobs() {
+    let left = Rc::new(Cell::new(Some(Duration::MAX)));
+    let (tx, swapped) = channel();
+    let mut rig = Rig::new();
+    let job_wait = Rc::clone(&left);
+    rig.c.job_wait = Box::new(move || job_wait.get());
+    let swap = Inbox::UpdateReady(Box::new(move || tx.send(()).unwrap()));
+    rig.c.handle(swap, Millis(0));
+    rig.event(Event::Tick, 1000);
+    assert!(swapped.try_recv().is_err(), "a file is being transcribed");
+    // The end of the last job sends a Tick; the pause for a follow-up run still holds it.
+    left.set(Some(Duration::from_secs(2)));
+    rig.event(Event::Tick, 2000);
+    assert!(swapped.try_recv().is_err());
+    left.set(None);
+    rig.event(Event::Tick, 4000);
+    assert!(swapped.try_recv().is_ok(), "the jobs are over");
+}
+
+/// No message comes after the pause that follows the last job: the loop has to wake itself.
+#[test]
+fn a_held_swap_runs_when_its_wait_ends_without_a_message() {
+    let (inbox, messages) = channel();
+    let (tx, swapped) = channel();
+    let mut rig = Rig::new();
+    let free_at = std::time::Instant::now() + Duration::from_millis(80);
+    rig.c.job_wait = Box::new(move || {
+        let left = free_at.saturating_duration_since(std::time::Instant::now());
+        (!left.is_zero()).then_some(left)
+    });
+    let quit = inbox.clone();
+    let swap = Inbox::UpdateReady(Box::new(move || {
+        tx.send(std::time::Instant::now()).unwrap();
+        quit.send(Inbox::Shutdown).unwrap();
+    }));
+    inbox.send(swap).unwrap();
+    // Ends the loop when the swap never comes, so the test fails instead of hanging.
+    let (done, watch) = channel::<()>();
+    let guard = std::thread::spawn(move || {
+        if watch.recv_timeout(Duration::from_secs(10)).is_err() {
+            let _ = inbox.send(Inbox::Shutdown);
+        }
+    });
+    rig.c.run(&messages, || Millis(0));
+    let _ = done.send(());
+    guard.join().unwrap();
+    let at = swapped.try_recv().expect("the swap ran");
+    assert!(at >= free_at, "not before its wait ended");
 }

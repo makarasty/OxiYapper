@@ -9,7 +9,7 @@ export global Icons {
     out property <image> logo: @image-url("logo.svg");
     // The title bar's copy of that mark at one small-icon size of Windows each: Slint hands an SVG
     // to the OS at 64 px and the OS shrinks it badly. `scale` is the display scale.
-    // shortcut: these PNGs are copied by hand out of assets/oxi.ico (same drawing), redo them when
+    // Known limit: these PNGs are copied by hand out of assets/oxi.ico (same drawing), redo them when
     // the mark changes (../icons/SOURCE.md).
     out property <image> window-logo-16: @image-url("../assets/logo-window-16.png");
     out property <image> window-logo-20: @image-url("../assets/logo-window-20.png");

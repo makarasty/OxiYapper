@@ -377,7 +377,7 @@ component TextView inherits Rectangle {
     }
     function track() {
         // A drag keeps the anchor the click put at the word's start and moves only the caret.
-        // shortcut: a fresh drag that starts on that very first letter and stays in the word
+        // Known limit: a fresh drag that starts on that very first letter and stays in the word
         // selects the whole word too; tell them apart by the pointer if that ever matters.
         if (input.has-focus && !root.keyed && root.clicked-b > root.clicked-a && input.anchor-position-byte-offset == root.clicked-a && input.cursor-position-byte-offset >= root.clicked-a && input.cursor-position-byte-offset < root.clicked-b) {
             input.set-selection-offsets(root.clicked-a, root.clicked-b);

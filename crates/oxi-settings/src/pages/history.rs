@@ -1047,7 +1047,7 @@ impl PageState {
 
     /// The samples of entry `id` and their rate; `None` when they cannot be read.
     ///
-    /// shortcut: reads the whole file (a 30 min recording at 48 kHz is about 350 MB of samples);
+    /// Known limit: reads the whole file (a 30 min recording at 48 kHz is about 350 MB of samples);
     /// stream it when recordings that long are common.
     fn read(&self, id: &str) -> Option<(Vec<f32>, u32)> {
         if !history::is_id(id) {
@@ -1997,7 +1997,7 @@ impl Marks {
     /// underlined (colour is not the only sign), the word being said in the accent colour. Every
     /// character is escaped, so dictated text never reads as markup.
     ///
-    /// shortcut: markdown folds a run of spaces into one; the text area under it does not, so a
+    /// Known limit: markdown folds a run of spaces into one; the text area under it does not, so a
     /// text with double spaces drifts from this layer (dictated text has none).
     fn markup(&self, text: &str, current: Option<usize>, accent: &str) -> String {
         let mut out = String::new();
@@ -2028,7 +2028,7 @@ impl Marks {
 /// The pauses of `samples` at `rate` the player jumps over, in their time. The voice gate scores
 /// 16 kHz audio: a recording at another rate (a recovered raw one) plays as it is.
 ///
-/// shortcut: no skips for a rate other than 16 kHz; resample first if raw recordings get played
+/// Known limit: no skips for a rate other than 16 kHz; resample first if raw recordings get played
 /// often.
 fn pauses(
     samples: &[f32],

@@ -151,7 +151,10 @@ pub struct Totals {
     pub voiced_ms: u64,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde's `skip_serializing_if` passes a reference
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
 const fn is_zero(n: &u64) -> bool {
     *n == 0
 }

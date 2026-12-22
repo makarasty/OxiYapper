@@ -23,7 +23,7 @@ use oxi_core::paths::part_path;
 use super::cmd::{Inbox, IoCmd};
 use super::ipc::Pushes;
 use super::lock;
-use super::update::UpdateCmd;
+use super::update::{Hold, UpdateCmd};
 use crate::net::{self, DownloadError, Downloaded};
 
 /// Shortest gap between two progress pushes (10 a second).
@@ -150,7 +150,10 @@ impl Worker {
             self.models_dir.clone(),
             self.active.clone(),
         );
+        let hold = Hold::start();
         let job = move || {
+            // An update waits until the end of the download is told.
+            let _hold = hold;
             let result = transfer(&*download, entry, &dir, &pushes, &run);
             // Free the id before the push: a window that asks again on `Done` must be heard.
             lock(&DOWNLOADING).remove(&part);
@@ -351,6 +354,11 @@ mod tests {
             Push::DownloadProgress { .. }
         ));
         assert_eq!(delete_model(&dir, entry), DeleteResult::InUse);
+        assert_eq!(
+            crate::daemon::update::wait_for_jobs(),
+            Some(Duration::MAX),
+            "an update waits for the download"
+        );
         assert!(part.exists(), "the running download's file stays");
         drop(go);
         assert!(matches!(

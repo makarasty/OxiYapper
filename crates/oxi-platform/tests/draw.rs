@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -773,7 +780,11 @@ fn the_pill_corner_is_the_card_radius_at_every_scale() {
         let radius = CARD_RADIUS as f32 * r.h as f32 / PILL_H_DIP as f32;
         // On the row at the corner's middle height the arc is at r(1 - cos 45deg) roughly.
         let want = radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few pixels, >= 0
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few pixels, >= 0"
+        )]
         let y = want as u32;
         let first = (0..pm.width()).find(|&x| alpha(&pm, x, y) > 128).unwrap() as f32;
         assert!(
@@ -826,7 +837,11 @@ fn the_pill_edge_is_smooth() {
         let inside = |x: f32, y: f32, inset: f32| {
             (x.min(radius) - radius).hypot(y.min(radius) - radius) <= radius - inset
         };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few pixels, >= 0
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few pixels, >= 0"
+        )]
         let n = radius.ceil() as u32 + 1;
         let mut worst = 0.0_f32;
         let mut total = 0.0_f32;
@@ -1005,7 +1020,10 @@ fn a_recording_after_a_hide_counts_from_zero() {
 /// With `OXI_SHOTS_DIR` set: every state at every scale, one sheet per scale on light and dark
 /// backgrounds for the eye, and the tray and app icon sheets.
 #[test]
-#[allow(clippy::too_many_lines)] // one block per kind of picture, read top to bottom
+#[allow(
+    clippy::too_many_lines,
+    reason = "one block per kind of picture, read top to bottom"
+)]
 fn shots() {
     let Some(dir) = std::env::var_os("OXI_SHOTS_DIR").map(PathBuf::from) else {
         return;

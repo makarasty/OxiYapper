@@ -73,7 +73,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     ok.then_some(free)
 }
 
-/// shortcut: no OS query wired up here yet, so no recommendation badge; read /proc/meminfo,
+/// Known limit: no OS query wired up here yet, so no recommendation badge; read /proc/meminfo,
 /// statvfs and the GPU list when this OS ships.
 #[cfg(not(windows))]
 pub const fn ram() -> Option<u64> {

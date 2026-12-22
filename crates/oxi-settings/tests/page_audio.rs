@@ -1,6 +1,13 @@
 //! Audio page under the testing backend, on a temporary config directory. No test here opens a
 //! microphone: the meter opens one on its 30 Hz timer, which only `OXI_MIC_TEST=1` runs.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;
@@ -355,7 +362,7 @@ fn control_columns_start_at_one_x_at_the_minimum_width() {
 }
 
 /// The level track starts under the Device select and the Test button beside it ends where the
-/// select ends (DS-3.3): one column, one pair of edges. shortcut: no size above 1280 px, where
+/// select ends (DS-3.3): one column, one pair of edges. Known limit: no size above 1280 px, where
 /// the Row's column outgrows the Combo's 360 px cap (finding on layout.slint `Row`); add
 /// 1920x1080 once that is fixed.
 #[test]

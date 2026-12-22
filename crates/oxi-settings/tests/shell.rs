@@ -1,5 +1,12 @@
 //! Settings shell under the testing backend, on a temporary config directory.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fmt::Write as _;
@@ -811,7 +818,7 @@ fn rail_starts_with_what_a_person_configures_first() {
 /// The real window on the real backend; `OXI_WINDOW_TEST=1 cargo test -p oxi-settings --test
 /// shell real_window -- --test-threads=1` (the event loop needs the main thread).
 #[cfg(windows)]
-#[allow(clippy::cast_precision_loss)] // window pixels
+#[allow(clippy::cast_precision_loss, reason = "window pixels")]
 #[test]
 fn real_window_has_a_maximize_box_and_no_maximum_size() {
     use slint::{LogicalSize, PhysicalPosition, Timer, TimerMode};
@@ -891,7 +898,11 @@ fn real_window_has_a_maximize_box_and_no_maximum_size() {
 /// `SLINT_SCALE_FACTOR=1.5 OXI_WINDOW_TEST=1 cargo test -p oxi-settings --test shell
 /// real_window_icon -- --test-threads=1` (the event loop needs the main thread).
 #[cfg(windows)]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // window pixels
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "window pixels"
+)]
 #[test]
 fn real_window_icon_is_a_small_icon() {
     use slint::{LogicalSize, PhysicalPosition, Timer, TimerMode};
@@ -1561,7 +1572,11 @@ fn system_theme_follows_the_os_scheme() {
 
 /// Win32 for the tests on the real window.
 #[cfg(windows)]
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)] // window pixels
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "window pixels"
+)]
 mod win32 {
     use std::ffi::c_void;
 
@@ -1592,7 +1607,7 @@ mod win32 {
         fn DeleteDC(dc: Hwnd) -> i32;
         fn DeleteObject(object: Hwnd) -> i32;
         fn SelectObject(dc: Hwnd, object: Hwnd) -> Hwnd;
-        #[allow(clippy::too_many_arguments)] // the shape of the Win32 call
+        #[allow(clippy::too_many_arguments, reason = "the shape of the Win32 call")]
         fn BitBlt(
             to: Hwnd,
             x: i32,

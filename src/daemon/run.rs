@@ -326,12 +326,17 @@ fn sync_autostart(on: bool) {
     }
 }
 
-/// The start config. One that does not parse starts on the defaults and is reported like a
-/// bad reload; the watcher applies the file once it is fixed. The last value is true when the
+/// The start config. One that cannot be read or parsed starts on [`unread_config`] and is
+/// reported like a bad reload; the watcher applies the file once it is fixed. A file that is gone
+/// says nothing about the person's choices: plain defaults. The last value is true when the
 /// load's migration turned history on: the migrated file is written back, so it is true once.
 fn load_config(path: &Path) -> (Config, Vec<String>, Option<ConfigError>, bool) {
+    let mut gone = false;
     let parsed = watch::read_with_retry(path)
-        .map_err(|e| ConfigError::Invalid(e.kind().to_string()))
+        .map_err(|e| {
+            gone = e.kind() == std::io::ErrorKind::NotFound;
+            ConfigError::Invalid(e.kind().to_string())
+        })
         .and_then(|text| ConfigFile::parse(&text));
     match parsed {
         Ok(file) => {
@@ -342,9 +347,24 @@ fn load_config(path: &Path) -> (Config, Vec<String>, Option<ConfigError>, bool) 
         }
         Err(e) => {
             tracing::warn!("config not applied, starting on the defaults: {e}");
-            (Config::default(), Vec::new(), Some(e), false)
+            let config = if gone {
+                Config::default()
+            } else {
+                unread_config()
+            };
+            (config, Vec::new(), Some(e), false)
         }
     }
+}
+
+/// The defaults for a `config.toml` that exists but could not be read: it may have turned the
+/// history limits and the clipboard history off, so nothing is deleted or left there on a guess.
+fn unread_config() -> Config {
+    let mut config = Config::default();
+    config.history.max_days = 0;
+    config.history.max_bytes = 0;
+    config.paste.keep_in_clipboard_history = false;
+    config
 }
 
 /// Writes the migrated `config.toml` back, so the migration and its notice happen once. A file
@@ -618,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_or_missing_config_starts_on_the_defaults_with_its_error() {
+    fn a_missing_config_starts_on_the_defaults_and_a_bad_one_deletes_and_leaks_nothing() {
         let dir = scratch_dir(&format!("oxi-run-{}", std::process::id()));
         let path = dir.join(CONFIG_FILE);
 
@@ -626,13 +646,20 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(matches!(error, Some(ConfigError::Invalid(_))), "{error:?}");
 
-        std::fs::write(&path, "[hotkey\n").unwrap();
+        std::fs::write(&path, "[history]\nmax_days = 0\n[hotkey\n").unwrap();
         let (config, _, error, _) = load_config(&path);
-        assert_eq!(config, Config::default());
+        assert_eq!((config.history.max_days, config.history.max_bytes), (0, 0));
+        assert!(!config.paste.keep_in_clipboard_history);
+        assert_eq!(config.hotkey, Config::default().hotkey);
         assert!(
             matches!(error, Some(ConfigError::Syntax { .. })),
             "{error:?}"
         );
+
+        std::fs::write(&path, b"\xff\xfe").unwrap();
+        let (config, _, error, _) = load_config(&path);
+        assert!(matches!(error, Some(ConfigError::Invalid(_))), "{error:?}");
+        assert_eq!(config, unread_config(), "not UTF-8: there, but unread");
 
         std::fs::write(&path, "[hotkey]\nchord = [\"Ctrl\", \"Shift\", \"F13\"]\n").unwrap();
         let (config, _, error, _) = load_config(&path);

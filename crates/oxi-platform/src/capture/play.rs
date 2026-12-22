@@ -36,7 +36,7 @@ struct Shared {
 /// end), `speed` times as fast, over and over while `looping`, jumping over `skips` that start at
 /// `from` or later (a start inside a skip plays from there: the user asked for that place).
 ///
-/// shortcut: the speed resamples, so the pitch follows it (2x sounds high); use a time stretch
+/// Known limit: the speed resamples, so the pitch follows it (2x sounds high); use a time stretch
 /// (WSOLA) if listening at speed ever needs the voice kept.
 #[derive(Debug, Clone, PartialEq)]
 struct Plan {

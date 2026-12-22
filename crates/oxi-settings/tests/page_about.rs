@@ -1,6 +1,13 @@
 //! About page: the Slint tile opens the std "Made with Slint" badge (R2.3, item 9), and every
 //! Built-with mark sits in its box at equal insets (item 11, DS-15.4).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::time::Duration;

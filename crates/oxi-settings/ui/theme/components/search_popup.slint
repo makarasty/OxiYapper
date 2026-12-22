@@ -51,7 +51,7 @@ export component SearchPopup inherits PopupWindow {
     }
     // The width of the control column a field sits in (DS-4.4): 360, 240 on a page under 720 px.
     width: Theme.control-column;
-    // shortcut: the geometry is final in the first frame (DS-25.4) because it follows the column,
+    // Known limit: the geometry is final in the first frame (DS-25.4) because it follows the column,
     // not the field; a field that is not a full column wide sets `width` from its owner.
     // The field and seven rows (eight when `detailed`).
     height: Theme.control-height + root.row-height * (root.detailed ? 8 : 7) + Theme.space-2 * 3;

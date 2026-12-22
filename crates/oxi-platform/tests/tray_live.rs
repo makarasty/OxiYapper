@@ -1,5 +1,12 @@
 //! Live tray tests on the real Explorer notification area; they run only with
 //! `OXI_TRAY_TEST=1`. Every icon a test adds is removed by `MainLoop`'s Drop, also on panic.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use std::io;

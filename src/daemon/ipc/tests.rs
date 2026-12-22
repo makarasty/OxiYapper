@@ -1537,6 +1537,46 @@ fn a_search_is_answered_with_its_own_seq_and_a_file_with_history_off_frees_the_s
     }
 }
 
+/// The count is one for the whole process, so only "held while mine runs" can be asked here; the
+/// release is tested beside `Hold`.
+#[test]
+fn a_test_run_and_a_file_run_hold_an_update_back() {
+    use crate::daemon::update::wait_for_jobs;
+    let dir = crate::log::scratch::scratch_dir(&format!("oxi-file-hold-{}", std::process::id()));
+    let rig = rig("hold");
+    rig.host.file_on.store(true, Ordering::SeqCst);
+    let mut conn = settings(&rig);
+    conn.send(&Request::HistoryRetranscribe {
+        run: 1,
+        id: hid(GOOD_ID),
+        set: SettingsSet::defaults(),
+        language: Language::RU,
+    })
+    .unwrap();
+    let Ok(Inbox::Ipc(IpcAsk::Test(job))) = rig.inbox.recv_timeout(WAIT) else {
+        panic!("no test job");
+    };
+    assert_eq!(wait_for_jobs(), Some(Duration::MAX));
+    let why = TestFailure::Failed;
+    job.reply.send(test_failed(1, why));
+    drop(job);
+    assert!(matches!(
+        conn.recv::<Push>().unwrap(),
+        Some(Push::TestResult { id: 1, .. })
+    ));
+    conn.send(&Request::TranscribeFile {
+        run: 2,
+        path: tone_gap_tone(&dir).to_string_lossy().into_owned(),
+        language: Language::RU,
+    })
+    .unwrap();
+    let Ok(Inbox::Ipc(IpcAsk::Test(piece))) = rig.inbox.recv_timeout(WAIT) else {
+        panic!("no piece");
+    };
+    assert_eq!(wait_for_jobs(), Some(Duration::MAX));
+    drop(piece);
+}
+
 #[test]
 fn a_file_run_stops_when_its_window_closes() {
     let dir = crate::log::scratch::scratch_dir(&format!("oxi-file-close-{}", std::process::id()));

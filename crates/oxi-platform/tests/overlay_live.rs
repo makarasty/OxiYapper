@@ -1,7 +1,18 @@
 //! Live overlay window. Runs only with `OXI_OVERLAY_TEST=1`: it puts the pill on screen for a
 //! moment. With `OXI_SHOTS_DIR` set it also saves what the screen showed.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // screen pixels and Win32 sizes are small and positive
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "screen pixels and Win32 sizes are small and positive"
+)]
 
 use std::path::PathBuf;
 use std::ptr::null_mut;

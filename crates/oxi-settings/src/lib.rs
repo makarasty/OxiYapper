@@ -25,8 +25,15 @@ pub use ctx::Ctx;
 pub use ipc::Ipc;
 use ipc::{Action, Event, Level, Link, Options};
 
-// Slint's generated code trips the workspace `unused_qualifications` lint; it is not ours to fix.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    reason = "Slint's generated code, not ours to fix"
+)]
 mod generated {
     slint::include_modules!();
 }
@@ -46,8 +53,13 @@ pub enum Error {
     Config(#[from] ConfigError),
 }
 
-/// Show the settings window and block until it is closed.
+/// Show the settings window and block until it is closed. With one already open, that one is
+/// raised instead.
 pub fn run() -> Result<(), Error> {
+    #[cfg(windows)]
+    let Some(claimed) = ipc::claim_window()? else {
+        return Ok(());
+    };
     let layout = oxi_platform::dirs::layout()?;
     oxi_platform::dirs::ensure(&layout)?;
     let skia = use_skia();
@@ -56,6 +68,9 @@ pub fn run() -> Result<(), Error> {
         // display driver); the platform cannot be re-selected after that, so run a fresh process.
         Err(Error::Ui(e)) if skia => {
             eprintln!("skia renderer failed ({e}); retrying with the software renderer");
+            // The fresh process claims the window itself.
+            #[cfg(windows)]
+            drop(claimed);
             rerun_with_software(e)
         }
         result => result,
@@ -179,7 +194,11 @@ fn spawn_note(e: &io::Error) -> String {
 /// Logical size and physical top-left of a new window centred in `area` (physical pixels, at
 /// `scale`).
 #[cfg(windows)]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // screen pixels
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "screen pixels"
+)]
 fn placement(area: Rect, scale: f32) -> (LogicalSize, PhysicalPosition) {
     let (w, h) = (area.w as f32 / scale, area.h as f32 / scale);
     let size = LogicalSize::new(
@@ -316,7 +335,7 @@ fn os_icons() -> Option<[slint::winit_030::winit::window::Icon; 2]> {
 /// the OS only when its cache key changes, and a pixel buffer has none (`None` against the
 /// backend's `None`), so the window kept the OS default. A no-op before the OS window exists (the
 /// window is also made with them, [`icons_at_creation`]) and under the testing backend.
-// shortcut: winit's window behind the pinned `slint =1.18.1` (`unstable-winit-030`); re-check it on
+// Known limit: winit's window behind the pinned `slint =1.19.1` (`unstable-winit-030`); re-check it on
 // every Slint bump.
 fn push_window_icon(window: &AppWindow) {
     #[cfg(windows)]
@@ -386,7 +405,7 @@ pub fn reset_accent(window: &AppWindow) {
 
 /// Puts our accent token (the user's accent, DS-20) where Slint keeps the system accent, which the
 /// std widgets still in use tint from; never the Windows accent (redesign spec 7.3).
-// shortcut: private Slint API, safe only while `slint` is pinned `=1.18.1`; re-check it on every
+// Known limit: private Slint API, safe only while `slint` is pinned `=1.19.1`; re-check it on every
 // Slint bump. The backend writes the system accent back when it creates the window and on a theme
 // change: `run` calls this once the window is up and the file poll repeats it (a no-op write when
 // nothing changed), so a new Windows accent can show for up to a second.
@@ -399,7 +418,7 @@ pub fn own_accent(window: &AppWindow) {
 /// The title bar follows an explicit Light or Dark pick: Slint sets only its own palette, and on
 /// Windows the OS keeps drawing the caption in the system theme. A no-op before the window exists
 /// and under the testing backend.
-// shortcut: winit's window behind the pinned `slint =1.18.1` (`unstable-winit-030`); re-check it on
+// Known limit: winit's window behind the pinned `slint =1.19.1` (`unstable-winit-030`); re-check it on
 // every Slint bump. A DWM call behind `oxi-platform` would not depend on it.
 pub fn caption_theme(window: &AppWindow, choice: ThemeChoice) {
     use slint::winit_030::WinitWindowAccessor as _;
@@ -416,7 +435,7 @@ pub fn caption_theme(window: &AppWindow, choice: ThemeChoice) {
 /// only what changed and treats a paint message as nothing to do, so pixels the OS dropped never
 /// come back: the window is created see-through (winit's blur-behind), the desktop shows where
 /// they were and only hovered rows are drawn again (`os_lost_pixels_are_repainted`).
-// shortcut: Slint turns partial rendering off for a window with a rendering notifier, and offers no
+// Known limit: Slint turns partial rendering off for a window with a rendering notifier, and offers no
 // direct switch; re-check it on every Slint bump. The software renderer has no notifier (`Err`) and
 // keeps partial rendering; it runs only when Skia cannot start.
 fn draw_whole_frames(window: &AppWindow) {
@@ -607,7 +626,7 @@ fn look_again(window: &AppWindow, ctx: &Ctx, linked: bool) {
 /// Puts back a frame the OS lost with no paint message, and looks at the files, on the events
 /// that can follow a lost frame or a change made while the window was not looked at. Nothing
 /// runs while the window sits still. A no-op under the testing backend.
-// shortcut: winit's window behind the pinned `slint =1.18.1` (`unstable-winit-030`), as
+// Known limit: winit's window behind the pinned `slint =1.19.1` (`unstable-winit-030`), as
 // `caption_theme`; re-check on every Slint bump. A frame lost while the window is neither focused
 // nor under the cursor stays wrong until the user comes back to it.
 fn watch_os_events(window: &AppWindow) {

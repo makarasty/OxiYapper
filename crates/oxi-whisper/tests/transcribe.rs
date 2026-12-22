@@ -1,6 +1,13 @@
 //! Needs `OXI_TINY_MODEL` (ggml-tiny.bin) and `OXI_JFK_WAV` (whisper.cpp samples/jfk.wav);
 //! each test skips with a message when they are unset.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::path::{Path, PathBuf};
 
 use oxi_core::audio::SAMPLE_RATE;

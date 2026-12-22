@@ -36,7 +36,7 @@ pub const MAX_MINUTES: u64 = 120;
 pub const EXTENSIONS: [&str; 6] = ["wav", "mp3", "m4a", "mp4", "flac", "ogg"];
 
 /// Seconds of the file's own audio gathered before one resample.
-/// shortcut: each block is resampled on its own, so its edges get a few ms of filter ramp every
+/// Known limit: each block is resampled on its own, so its edges get a few ms of filter ramp every
 /// 30 s; harmless for speech, upgrade to the stream resampler of `oxi_core::audio` once it is public.
 const BLOCK_SECONDS: usize = 30;
 

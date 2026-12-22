@@ -1,6 +1,13 @@
 //! Real Windows clipboard. Runs only with `OXI_CLIPBOARD_TEST=1`. Each test first saves the
 //! clipboard it found and puts it back on drop. Every write here carries the exclusion markers,
 //! so a run adds nothing to the user's Win+V history; the history-on markers are unit-tested.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use std::ptr::{null, null_mut};

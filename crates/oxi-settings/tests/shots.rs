@@ -2,6 +2,13 @@
 //! size, light and dark. With `OXI_SHOTS_DIR` set, each lands in
 //! `settings-<screen>-<width>-<theme>.png` for visual review.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::cell::RefCell;
@@ -72,7 +79,11 @@ impl Platform for Shots {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let (w, h) = SIZE.get();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive pixels"
+        )]
         window.set_size(PhysicalSize::new(w as u32, h as u32));
         LAST.with_borrow_mut(|last| *last = Some(window.clone()));
         Ok(window)
@@ -102,7 +113,11 @@ fn open_with(screen: &str, config: Option<&str>, prepare: fn(&Layout)) -> AppWin
 /// `window` at `size` logical px and `scale`.
 fn render(window: &AppWindow, size: (f32, f32), scale: f32) -> Pixmap {
     let surface = LAST.with_borrow(Clone::clone).unwrap();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole positive pixels"
+    )]
     let (w, h) = ((size.0 * scale) as u32, (size.1 * scale) as u32);
     surface.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
@@ -250,7 +265,11 @@ fn update_confirm_rings_keep_checking_for_the_keyboard_only() {
         let keep = common::with_role(window, "Keep checking", AccessibleRole::Button);
         let (at, height) = (keep.absolute_position(), keep.size().height);
         let pixmap = render(window, TALL, 1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive pixels"
+        )]
         let pixel = |x: f32| {
             pixmap
                 .pixel(x as u32, (at.y + height / 2.0) as u32)
@@ -273,7 +292,11 @@ fn update_confirm_rings_keep_checking_for_the_keyboard_only() {
     let switch = common::with_role(&window, "Check for updates", AccessibleRole::Switch);
     let (at, size) = (switch.absolute_position(), switch.size());
     // The ring is the only change in the switch's box (and 8 px around it) since the first frame.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole positive pixels"
+    )]
     let around = |window: &AppWindow| {
         let pixmap = render(window, TALL, 1.0);
         let (x0, x1) = ((at.x - 8.0) as u32, (at.x + size.width + 8.0) as u32);
@@ -330,7 +353,11 @@ fn update_confirm_turn_off_turns_red_on_hover() {
     let (at, size) = (button.absolute_position(), button.size());
     let red = window.global::<oxi_settings::Tokens>().get_error_fill();
     // Inside the button, left of its label.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole positive pixels"
+    )]
     let (x, y) = ((at.x + 6.0) as u32, (at.y + size.height / 2.0) as u32);
     let is_red = |window: &AppWindow| {
         let p = render(window, TALL, 1.0).pixel(x, y).unwrap();
@@ -356,7 +383,11 @@ fn overlay_tile_ring_is_for_the_keyboard_only() {
         let tile = common::with_role(window, "Bottom right", AccessibleRole::RadioButton);
         let (at, size) = (tile.absolute_position(), tile.size());
         let pixmap = render(window, DEFAULT, 1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive pixels"
+        )]
         let pixel = |y: f32| {
             pixmap
                 .pixel((at.x + size.width / 2.0) as u32, y as u32)
@@ -402,7 +433,11 @@ fn overlay_position_row_dims_when_the_config_is_read_only() {
             .find(|e| e.accessible_role() == Some(AccessibleRole::Text))
             .expect("the Position title");
         let (at, size) = (title.absolute_position(), title.size());
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive pixels"
+        )]
         let (x0, y0, x1, y1) = (
             at.x as u32,
             at.y as u32,
@@ -639,7 +674,11 @@ fn a_stat_card_fills_for_each_state() {
     let fill = || {
         // The fill fades over motion-quick on the clock: skip past it.
         advance(std::time::Duration::from_millis(150));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive pixels"
+        )]
         let pixel = render(&window, DEFAULT, 1.0)
             .pixel(x as u32, y as u32)
             .unwrap();
@@ -1457,7 +1496,11 @@ fn tile_icon_renders_inside_its_card() {
     let (pos, size) = (card.absolute_position(), card.size());
     // The icon is 32px wide and centred, above the title: its column in the card's top half holds
     // no title ink, so only the icon can fill it (on a light page with no other dark fill).
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // logical px at scale 1
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "logical px at scale 1"
+    )]
     let dark = (pos.y as u32..(pos.y + size.height / 2.0) as u32)
         .flat_map(|y| {
             let mid = pos.x + size.width / 2.0;
@@ -1498,7 +1541,11 @@ fn stat_values_share_a_baseline_where_a_label_wraps() {
     let ink_top = |label: &str| {
         let card = common::one(&window, label);
         let (at, size) = (card.absolute_position(), card.size());
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive px
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole positive px"
+        )]
         let (x0, y0, x1, y1) = (
             at.x as u32,
             at.y as u32,
@@ -1643,7 +1690,11 @@ fn shot_search_flash() {
 /// The pixels of `pixmap` around `element` (6 px past each side, where a focus ring is drawn).
 fn around(pixmap: &Pixmap, element: &ElementHandle) -> Vec<u8> {
     let (at, size) = (element.absolute_position(), element.size());
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole positive pixels"
+    )]
     let (x0, y0, x1, y1) = (
         (at.x as u32).saturating_sub(6),
         (at.y as u32).saturating_sub(6),

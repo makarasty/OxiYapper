@@ -268,7 +268,7 @@ export component TextField {
     out property <bool> has-focus: input.has-focus;
     out property <bool> has-hover: hover-area.has-hover;
     // The press the TextInput (the focus it takes) and the glyph's TouchArea swallow still counts: a
-    // child that grabs the press stops `hover-area` from seeing it. shortcut: a press on a field that
+    // child that grabs the press stops `hover-area` from seeing it. Known limit: a press on a field that
     // already has the focus (and no glyph under it) is not seen, so its tip still waits.
     out property <bool> pressed: hover-area.pressed || focus-press || glyph-pressed;
     property <bool> glyph-pressed;
@@ -294,7 +294,7 @@ export component TextField {
     }
 
     property <bool> live: root.enabled && !root.locked;
-    // shortcut: "keyboard focus" is focus gained while the pointer is not over the field, so a Tab
+    // Known limit: "keyboard focus" is focus gained while the pointer is not over the field, so a Tab
     // with the mouse resting on this very field draws no ring; a FocusReason on TextInput fixes it.
     property <bool> key-focus;
     changed has-focus => {
@@ -465,7 +465,7 @@ export component TextArea {
     }
 
     property <bool> live: root.enabled && !root.locked;
-    // shortcut: as TextField's `key-focus`.
+    // Known limit: as TextField's `key-focus`.
     property <bool> key-focus;
     changed pick => {
         Shell.quiet-focus = true;

@@ -15,10 +15,10 @@ pub trait Message: Sized {
 }
 
 macro_rules! message {
-    ($($t:ty),*) => {$(
+    ($($t:ty: $encode:ident),*) => {$(
         impl Message for $t {
             fn encode(&self) -> String {
-                oxi_core::ipc::encode(self)
+                oxi_core::ipc::$encode(self)
             }
             fn decode(dec: &mut Decoder) -> Option<Result<Self, DecodeError>> {
                 dec.decode()
@@ -26,7 +26,7 @@ macro_rules! message {
         }
     )*};
 }
-message!(Request, Push);
+message!(Request: encode, Push: encode_push);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -86,7 +86,7 @@ fn pipe_suffix(value: Option<&std::ffi::OsStr>) -> Option<&str> {
     ok
 }
 
-// shortcut: Unix has no per-user socket directory yet, fill it with the Unix platform module.
+// Known limit: Unix has no per-user socket directory yet, fill it with the Unix platform module.
 #[cfg(not(windows))]
 pub fn default_name() -> io::Result<String> {
     Err(io::Error::new(
@@ -120,7 +120,7 @@ impl Server {
                     retried = true;
                     continue;
                 }
-                // shortcut: two launches racing on one stale socket can both unlink it and one
+                // Known limit: two launches racing on one stale socket can both unlink it and one
                 // loses the name; when Unix lands, guard with a lock file or bind a temp path
                 // and rename it over.
                 // Only a socket file left by a crash refuses; a missing Windows pipe is NotFound.
@@ -214,7 +214,7 @@ impl Conn {
         Ok(Self::new(stream.into()))
     }
 
-    // shortcut: no peer-credential check or busy wait on Unix; the 0700 socket directory is
+    // Known limit: no peer-credential check or busy wait on Unix; the 0700 socket directory is
     // the guard until the Unix module lands.
     #[cfg(not(windows))]
     fn connect_within(name: &str, _busy_wait: Duration) -> Result<Self, Error> {
@@ -282,7 +282,7 @@ impl Conn {
     pub fn recv<T: Message>(&mut self) -> io::Result<Option<T>> {
         self.check_broken()?;
         let mut buf = [0u8; 16 * 1024];
-        // shortcut: on Unix the socket timeout applies per read; make it per call when the
+        // Known limit: on Unix the socket timeout applies per read; make it per call when the
         // Unix module lands.
         #[cfg(windows)]
         let deadline = self.read_timeout.map(|limit| Instant::now() + limit);
@@ -326,7 +326,7 @@ impl Conn {
         crate::os::pipe::client_pid(pipe.inner().as_handle())
     }
 
-    // shortcut: no peer-credential lookup on Unix until its module lands.
+    // Known limit: no peer-credential lookup on Unix until its module lands.
     #[cfg(not(windows))]
     pub fn peer_pid(&self) -> io::Result<u32> {
         Err(io::Error::new(

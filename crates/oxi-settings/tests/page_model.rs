@@ -2,6 +2,13 @@
 //! model files are a few synthetic bytes; the download tests with a fake daemon link live next
 //! to the page (`pages::model::tests`), which can bind it to `Ipc::fake()`.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;
@@ -1730,7 +1737,15 @@ fn settings_rows_lead_with_distinct_glyphs() {
 }
 
 // Slint's generated code trips the workspace `unused_qualifications` lint; it is not ours to fix.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    reason = "Slint's generated code, not ours to fix"
+)]
 mod browse_probe {
     slint::slint! {
         #[edition = "1.19"]

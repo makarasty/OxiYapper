@@ -108,7 +108,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// Runs again after Reset to defaults: an editor with unsaved edits keeps them, the rest reload.
-// shortcut: closing the window drops unsaved edits without asking; add a close confirm when the
+// Known limit: closing the window drops unsaved edits without asking; add a close confirm when the
 // shell gets a close hook.
 pub fn bind(window: &AppWindow, ctx: &Ctx) {
     let s = window.global::<TextState>();
@@ -1041,7 +1041,7 @@ fn find_apps(roots: Option<Vec<PathBuf>>) -> Vec<Found> {
     .collect()
 }
 
-/// shortcut: no app scan off Windows yet; the typed exe (bundle id, `WM_CLASS`) is the way there.
+/// Known limit: no app scan off Windows yet; the typed exe (bundle id, `WM_CLASS`) is the way there.
 #[cfg(not(windows))]
 fn find_apps(_: Option<Vec<PathBuf>>) -> Vec<Found> {
     Vec::new()
@@ -1528,6 +1528,7 @@ mod filter_tests {
 }
 
 #[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 mod tests {
     use std::fmt::Write;
     use std::fs;

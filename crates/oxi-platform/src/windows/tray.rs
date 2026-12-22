@@ -423,7 +423,7 @@ impl MainLoop {
     }
 
     /// The icon of the phase and badge at the small-icon size of the window's DPI.
-    // shortcut: the size is read when the icon is drawn, so a DPI change shows at the next phase.
+    // Known limit: the size is read when the icon is drawn, so a DPI change shows at the next phase.
     fn render(&self) -> io::Result<HICON> {
         // SAFETY: `hwnd` is our live window; both calls only read.
         let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.hwnd)) };

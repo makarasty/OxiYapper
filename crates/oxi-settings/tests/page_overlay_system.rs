@@ -2,6 +2,13 @@
 //! request a position click sends is checked by a unit test in `pages::overlay`: `open` takes no
 //! fake daemon link yet.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;

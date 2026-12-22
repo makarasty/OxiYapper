@@ -65,7 +65,7 @@ impl Sample {
 }
 
 /// The text the person edited into the current one: the kept version made by the same run
-/// (model, language, settings) as the text now. shortcut: a Transcribe again with the same model
+/// (model, language, settings) as the text now. Known limit: a Transcribe again with the same model
 /// and settings reads as an edit; whisper gives the same text then, and an unchanged text is not
 /// written, so it is rare.
 fn edited_from(meta: &Meta) -> Option<&str> {

@@ -50,7 +50,7 @@ use crate::draw::{PillCanvas, bgra_into};
 const CLASS: PCWSTR = w!("OxiYapperOverlay");
 const TIMER: usize = 1;
 /// Per-pixel alpha from the premultiplied DIB.
-#[allow(clippy::cast_possible_truncation)] // the flags are 0 and 1
+#[allow(clippy::cast_possible_truncation, reason = "the flags are 0 and 1")]
 const BLEND: BLENDFUNCTION = BLENDFUNCTION {
     BlendOp: AC_SRC_OVER as u8,
     BlendFlags: 0,
@@ -425,7 +425,7 @@ impl Inner<'_> {
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             if animated {
-                #[allow(clippy::cast_possible_truncation)] // 1000 / 30
+                #[allow(clippy::cast_possible_truncation, reason = "1000 / 30")]
                 SetTimer(self.hwnd, TIMER, (1000 / METER_HZ) as u32, None);
             } else {
                 KillTimer(self.hwnd, TIMER);

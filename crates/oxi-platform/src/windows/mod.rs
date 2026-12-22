@@ -6,6 +6,7 @@ pub mod display;
 pub mod foreground;
 pub mod hook;
 pub mod input;
+pub mod instance;
 pub mod keys;
 pub mod launchers;
 pub mod mapped;

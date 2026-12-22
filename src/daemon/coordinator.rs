@@ -161,7 +161,7 @@ pub struct Coordinator<H> {
     /// usage stats.
     spoken: HashMap<JobId, (Millis, Millis)>,
     /// When the text of the latest dictation arrived, to log how long the hold gap kept it.
-    /// shortcut: one slot, a job overtaken by a newer text logs no wait; upgrade to a map if
+    /// Known limit: one slot, a job overtaken by a newer text logs no wait; upgrade to a map if
     /// the log shows many `held_ms` missing.
     transcribed_at: Option<(JobId, std::time::Instant)>,
     /// Counts of finished dictations go here; never their text.
@@ -184,8 +184,12 @@ pub struct Coordinator<H> {
     /// The model the newest recording runs with: a recording that starts while jobs still wait
     /// for whisper keeps it (arch-plan 9.2, no switch mid-queue).
     model: String,
-    /// The update's swap, held until no dictation runs (`Inbox::UpdateReady`).
+    /// The update's swap, held until no dictation and no background job runs
+    /// (`Inbox::UpdateReady`).
     update: Option<Box<dyn FnOnce() + Send>>,
+    /// How long the swap must wait for background jobs (`update::wait_for_jobs`). A field so a
+    /// test does not see the jobs of the others in its process.
+    job_wait: Box<dyn Fn() -> Option<Duration>>,
 }
 
 impl<H: ChordHook> Coordinator<H> {
@@ -265,6 +269,7 @@ impl<H: ChordHook> Coordinator<H> {
             stale_file_writes: HashSet::new(),
             model: String::new(),
             update: None,
+            job_wait: Box::new(super::update::wait_for_jobs),
         };
         c.send_config();
         c.sync_warnings();
@@ -279,7 +284,12 @@ impl<H: ChordHook> Coordinator<H> {
             self.feed(Event::Tick, now());
         }
         loop {
-            let msg = match wait(self.state.next_deadline(), now()) {
+            // A held swap whose wait ended since the last message is due at once.
+            let swap = self
+                .swap_waits()
+                .then(|| (self.job_wait)().unwrap_or_default());
+            let deadline = wait(self.state.next_deadline(), now());
+            let msg = match deadline.into_iter().chain(swap).min() {
                 Some(timeout) => inbox.recv_timeout(timeout),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -352,10 +362,8 @@ impl<H: ChordHook> Coordinator<H> {
         if was != Phase::Idle && self.state.phase() == Phase::Idle {
             super::trim::soon();
         }
-        if self.update.is_some()
-            && !self.quitting
-            && self.state.phase() == Phase::Idle
-            && !self.state.busy()
+        if self.swap_waits()
+            && (self.job_wait)().is_none()
             && let Some(swap) = self.update.take()
         {
             swap();
@@ -365,6 +373,14 @@ impl<H: ChordHook> Coordinator<H> {
         if up && let Some(report) = self.changed_status() {
             super::ipc::announce_status(&report);
         }
+    }
+
+    /// An update waits for its swap and no dictation is in its way.
+    fn swap_waits(&self) -> bool {
+        self.update.is_some()
+            && !self.quitting
+            && self.state.phase() == Phase::Idle
+            && !self.state.busy()
     }
 
     /// The status to push when what the window shows changed since the last push (the first

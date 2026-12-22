@@ -51,7 +51,7 @@ pub fn local_now() -> (Date, u32) {
 }
 
 /// The UTC day and the milliseconds since its midnight.
-/// shortcut: UTC, not local time; switch to the OS local time with `stats_store::today`.
+/// Known limit: UTC, not local time; switch to the OS local time with `stats_store::today`.
 #[cfg(not(windows))]
 pub fn local_now() -> (Date, u32) {
     let ms = SystemTime::now()

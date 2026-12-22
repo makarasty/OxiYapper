@@ -67,6 +67,8 @@ embed-resource = "3.0"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_qualifications = "warn"
+unused_lifetimes = "warn"
+non_ascii_idents = "warn"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -79,6 +81,16 @@ cast_precision_loss = "allow" # audio math: sample counts to f32
 # Restriction lints worth having: platform code is mostly FFI.
 undocumented_unsafe_blocks = "warn"
 dbg_macro = "warn"
+# The release build aborts on a panic, so one in the daemon ends dictation until a restart: errors
+# are values outside tests (clippy.toml exempts tests; build scripts fail the build, not the app).
+unwrap_used = "warn"
+get_unwrap = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+# An exception from a rule says why, in the attribute, where a reader and the compiler see it.
+allow_attributes_without_reason = "warn"
 
 # The app binary. `cargo build --release --features vulkan` at the root builds it.
 [package]

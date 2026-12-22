@@ -3,8 +3,23 @@
 //! components never read the system accent). With `OXI_SHOTS_DIR` set, each sheet lands in
 //! `gallery-<name>.png`, plus `gallery-<name>-pNN.png` slices that are readable at 1:1.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 // Slint's generated code trips the workspace `unused_qualifications` lint; it is not ours to fix.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    reason = "Slint's generated code, not ours to fix"
+)]
 mod gallery {
     include!(concat!(env!("OUT_DIR"), "/gallery.rs"));
 }
@@ -13,7 +28,15 @@ mod common;
 
 // Probes for the shared controls, built here so the gallery sheet stays the page-task's file.
 // Slint's generated code trips the workspace `unused_qualifications` lint; it is not ours to fix.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    reason = "Slint's generated code, not ours to fix"
+)]
 mod controls {
     slint::slint! {
         #[edition = "1.19"]
@@ -235,7 +258,11 @@ fn sheet(dark: bool) -> GalleryShot {
     shot
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "whole positive pixels"
+)]
 fn render(shot: &GalleryShot, scale: f32) -> Pixmap {
     let surface = LAST.with_borrow(Clone::clone).unwrap();
     surface.dispatch_event(WindowEvent::ScaleFactorChanged {
@@ -310,7 +337,7 @@ fn gallery_light() {
     // view, which shows `edge` (half a gap) more than the grid's height on each side.
     let t = shot.global::<Theme>();
     let row_height = t.get_tile_height() + t.get_tile_gap();
-    #[allow(clippy::cast_precision_loss)] // a row index
+    #[allow(clippy::cast_precision_loss, reason = "a row index")]
     let top = (31 / shot.get_long_grid_columns()) as f32 * row_height;
     let (from, to) = (
         shot.get_long_grid_scrolled(),
@@ -1142,7 +1169,11 @@ fn clicks_on_segmented_tiles_and_slider_draw_no_ring() {
 /// Item 16: a pick cross-fades the check badges with `motion-quick` (no badge popping in at once,
 /// which read as a blink), and the first paint shows the selected tile's badge without a fade.
 #[test]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole positive pixels
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "whole positive pixels"
+)]
 fn tile_pick_fades_the_check_badge_in() {
     let _ = slint::platform::set_platform(Box::new(Shots));
     let probe = ClickRingProbe::new().unwrap();
@@ -1193,8 +1224,9 @@ fn tile_pick_fades_the_check_badge_in() {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)] // whole positive pixels
+    clippy::cast_precision_loss,
+    reason = "whole positive pixels"
+)]
 fn tile_press_never_dips_below_the_rest_fill_in_dark() {
     use slint::private_unstable_api::re_exports::{ColorScheme, WindowInner};
 

@@ -2,6 +2,13 @@
 //! (`--test-threads=1`): every test injects real keys into the session.
 //!
 //! Chords are F13-based; Ctrl+Win is never injected (the owner's dictation tool listens on it).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use std::ptr;

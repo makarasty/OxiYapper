@@ -2,6 +2,13 @@
 //! fake model of a real model's size takes no real disk (14,000 leftover folders and 357 GB of
 //! fakes filled drive C on 2026-11-10).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;

@@ -53,7 +53,7 @@ pub fn progress_span(percent: Option<u8>, now: Millis) -> (f32, f32) {
     if let Some(p) = percent {
         return (0.0, f32::from(p.min(100)) / 100.0);
     }
-    #[allow(clippy::cast_precision_loss)] // under SWEEP, a few thousand ms
+    #[allow(clippy::cast_precision_loss, reason = "under SWEEP, a few thousand ms")]
     let t = (now.0 % SWEEP.0) as f32 / SWEEP.0 as f32;
     let head = t * (1.0 + SWEEP_LEN);
     ((head - SWEEP_LEN).max(0.0), head.min(1.0))
@@ -168,7 +168,10 @@ pub fn place(position: OverlayPosition, work_area: Rect, scale: f32) -> Rect {
     } else {
         1.0
     };
-    #[allow(clippy::cast_possible_truncation)] // pixel sizes are small; the cast saturates
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "pixel sizes are small; the cast saturates"
+    )]
     let px = |dip: i32| (dip as f32 * scale).round() as i32;
     let w = px(PILL_W_DIP).min(work_area.w).max(0);
     let h = px(PILL_H_DIP).min(work_area.h).max(0);

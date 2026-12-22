@@ -482,7 +482,7 @@ fn on_key(event: &KBDLLHOOKSTRUCT, wparam: WPARAM) -> bool {
         if own_key(input, s.tracker.chord(), keys::key_held) {
             OWN_KEYS.fetch_add(1, Ordering::Relaxed);
         }
-        #[cfg_attr(not(test), expect(unused_mut))]
+        #[cfg_attr(not(test), expect(unused_mut, reason = "only a test changes it"))]
         let mut verdict = s.tracker.on_key(input, ctx);
         #[cfg(test)]
         tests::seam(input, &mut verdict);

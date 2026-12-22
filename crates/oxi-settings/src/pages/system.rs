@@ -114,7 +114,10 @@ pub fn bind(window: &AppWindow, ctx: &Ctx) {
     ));
     s.set_app_language(language_row(file.config.ui.language));
     s.set_history_on(file.config.history.enabled);
-    #[allow(clippy::cast_precision_loss)] // whole numbers far below 2^24 in any sane config
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "whole numbers far below 2^24 in any sane config"
+    )]
     {
         s.set_history_days(file.config.history.max_days as f32);
         // Up, so a limit under 1 GB is not shown as "No limit"; the note says what it really is.
@@ -294,7 +297,7 @@ fn typed(weak: &Weak<AppWindow>, ctx: &Ctx, check: &Rc<Timer>, text: &str) {
     let folder = if text.is_empty() {
         Ok(String::new())
     } else if Path::new(text).is_absolute() {
-        // shortcut: the stat runs on the UI thread, so a share that is offline can stall it; move it
+        // Known limit: the stat runs on the UI thread, so a share that is offline can stall it; move it
         // to the check's thread when that shows up.
         if fs::metadata(text).is_ok_and(|m| !m.is_dir()) {
             Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, FOLDER_IS_A_FILE).into())
@@ -347,7 +350,7 @@ fn browse(_: &Weak<AppWindow>, _: &Ctx, _: &Rc<Timer>, _: &str) {}
 
 /// Fills the folder row. The check touches the disk and a UNC path to an offline host can block,
 /// so it runs off the UI thread; a newer check replaces the timer and drops the older answer.
-/// shortcut: a folder that vanishes while the page stays open shows on the next visit; upgrade
+/// Known limit: a folder that vanishes while the page stays open shows on the next visit; upgrade
 /// when the daemon reports its save failures to this window.
 fn show_folder(weak: &Weak<AppWindow>, ctx: &Ctx, check: &Rc<Timer>) {
     let Some(window) = weak.upgrade() else {
@@ -432,7 +435,11 @@ fn writable(dir: &Path) -> &'static str {
 }
 
 /// The picker row of `language`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // a handful of rows
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "a handful of rows"
+)]
 fn language_row(language: AppLanguage) -> i32 {
     APP_LANGUAGES
         .iter()

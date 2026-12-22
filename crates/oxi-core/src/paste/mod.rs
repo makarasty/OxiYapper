@@ -1,6 +1,8 @@
 //! Paste: the outcome vocabulary, the clipboard and input traits each OS implements, and the
 //! paste algorithm itself (ARCHITECTURE 10, decision D6).
 
+use std::borrow::Cow;
+
 use crate::config::{Paste, PasteMode, PasteRule, TypeSpeed};
 use crate::hotkey::{Chord, Key};
 use crate::types::Millis;
@@ -29,8 +31,8 @@ pub enum PasteOutcome {
     /// Pasted, but the user's old clipboard was not put back: every restore try failed
     /// (item 52). The user is told.
     PastedNoRestore,
-    /// Nothing landed: `SendInput` inserted no events, a secure desktop, or setting the
-    /// clipboard failed. The coordinator keeps the text for "Copy last text" (item 42).
+    /// The text did not land whole: `SendInput` inserted no events, a secure desktop, setting the
+    /// clipboard failed, or the user went to another window while it was being typed. The coordinator keeps the text for "Copy last text" (item 42).
     Failed,
     /// To-file only: the text was for the file alone and its write failed. Kept for "Copy last
     /// text" like [`Self::Failed`].
@@ -340,7 +342,7 @@ pub trait Input {
     }
     /// The foreground window, its focused control and the person's own key-down count; `None`
     /// when the OS gives none (a locked or secure desktop, no key hook) or this input cannot tell
-    /// (the default), which stops the optional Enter.
+    /// (the default), which stops the optional Enter. Typing stops when the window changes.
     fn focus(&mut self) -> Option<Focus> {
         None
     }
@@ -492,7 +494,7 @@ impl OurEntries {
     /// dictation of this one: one `key value` line each for the clipboard number, the newest
     /// history entry, every id of ours and `pushed 1` when [`pushed`](Self::pushed) is set. Ids
     /// and numbers only; the marks of unseen writes (a hash of the text) are not kept.
-    // shortcut: a number of an earlier boot can equal the new session's by chance and hide a
+    // Known limit: a number of an earlier boot can equal the new session's by chance and hide a
     // copy still registering; upgrade by saving the boot time with it.
     #[must_use]
     pub fn to_text(&self) -> String {
@@ -616,7 +618,7 @@ fn still_registering(
     input: &mut impl Input,
 ) -> bool {
     for _ in 1..HISTORY_POLLS {
-        // shortcut: a write of ours not seen in time that registers now also changes the top,
+        // Known limit: a write of ours not seen in time that registers now also changes the top,
         // and a second copy still registering behind a first one is not seen. Upgrade: compare
         // entry timestamps with the copy's time.
         if list.first().map(String::as_str) != Some(top) {
@@ -716,7 +718,7 @@ fn clear_ours(
     let all = list.clone();
     // Only an empty history proves no entry of ours we lost track of is left in it; room a user
     // delete made does not (re-review 2026-11-13: each delete reopened one more push-out).
-    // shortcut: after such a loss a full history keeps dictations out until one of ours is
+    // Known limit: after such a loss a full history keeps dictations out until one of ours is
     // tracked again (any paste into room below the cap) or the history is seen empty. Upgrade:
     // entry timestamps.
     if all.is_empty() {
@@ -739,7 +741,7 @@ fn clear_ours(
         // A copy made since our last paste, if the history took it, is the newest entry: one with
         // the dictation's text on top may be that copy (`late_write` could not tell), so it is
         // left alone and the mark dropped. Below the top it is our write, registered late.
-        // shortcut: our late write on top under a copy that never shows in time leaks one entry,
+        // Known limit: our late write on top under a copy that never shows in time leaks one entry,
         // and a same-text copy followed by another copy is taken for ours. Upgrade: entry
         // timestamps.
         if copied && !excluded && i == 0 {
@@ -756,7 +758,7 @@ fn clear_ours(
                     ours.ids.push(id);
                 }
             }
-            // shortcut: another entry in that place means ours most likely never registered; it
+            // Known limit: another entry in that place means ours most likely never registered; it
             // is given up after UNSEEN_MISSES pastes. Upgrade: match by the entry's timestamp.
             Some(_) => missed(mark, ours),
             // Failed, timed out or a non-text entry: looked for again next time.
@@ -860,7 +862,7 @@ fn wait_for_new_top(
         if !time_left(deadline, clip) {
             return None;
         }
-        // shortcut: a late copy of the user's with exactly the dictated text, registering before
+        // Known limit: a late copy of the user's with exactly the dictated text, registering before
         // ours, is taken for ours. Upgrade: compare entry timestamps with the write's time.
         match clip.history_text(&top) {
             Some(text) if fnv(&text) == hash => return Some(top),
@@ -942,6 +944,57 @@ fn restore_retrying<C: Clipboard>(
     Restored::Failed
 }
 
+/// What one read of the foreground window decides about the delivery.
+struct Target<'a> {
+    /// The dictation, on one line where a pasted line break runs a command.
+    text: Cow<'a, str>,
+    plan: Plan,
+    pace: TypePace,
+    elevated: bool,
+    /// A rule for the app sets the mode.
+    by_rule: bool,
+}
+
+fn target<'a>(text: &'a str, paste: &Paste, input: &impl Input) -> Target<'a> {
+    let (fg, console) = input.foreground_console();
+    // Joined for every path, the clipboard-only ones too: the user's own Ctrl+V into cmd runs a
+    // line break.
+    let text = if join_lines(paste, &fg.app, &console) {
+        Cow::Owned(one_line(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    Target {
+        text,
+        plan: plan(paste, &fg),
+        pace: type_pace(paste, &fg),
+        elevated: fg.elevated,
+        by_rule: rule_for(&paste.rules, &fg.app).is_some_and(|r| r.mode.is_some()),
+    }
+}
+
+/// Delivers to a window that takes no paste chord (elevated, or type mode); `None`: it takes one.
+fn without_chord(
+    target: &Target<'_>,
+    keep: bool,
+    clip: &mut impl Clipboard,
+    input: &mut impl Input,
+    ours: &mut OurEntries,
+    report: &mut dyn FnMut(PasteStep),
+) -> Option<PasteOutcome> {
+    if target.elevated {
+        let why = ClipboardOnlyWhy::Elevated;
+        return Some(clipboard_only(&target.text, keep, clip, input, ours, why));
+    }
+    let why = if target.by_rule {
+        TypedWhy::Rule
+    } else {
+        TypedWhy::Mode
+    };
+    (target.plan.mode == PasteMode::Type)
+        .then(|| type_text(&target.text, why, target.pace, input, report))
+}
+
 /// Delivers `text` to the foreground app: ARCHITECTURE section 10, steps 1-7 and type mode.
 /// History order (item 52, owner 2026-11-10; item 22, 2026-11-13): our earlier entries are
 /// deleted by id, the dictation is written into the history and pasted, the worker waits
@@ -970,51 +1023,47 @@ pub fn paste_with<C: Clipboard>(
         input.sleep(MODIFIER_POLL);
         waited = waited + MODIFIER_POLL;
     };
-    // Read after the wait: the text goes where focus is at paste time (item 41). Joined before
-    // every path, the clipboard-only ones too: the user's own Ctrl+V into cmd runs a line break.
-    let (fg, console) = input.foreground_console();
-    let joined;
-    let text = if join_lines(paste, &fg.app, &console) {
-        joined = one_line(text);
-        joined.as_str()
-    } else {
-        text
-    };
+    // Read after the wait: the text goes where focus is at paste time (item 41).
+    let first = target(text, paste, input);
     if held {
         let why = ClipboardOnlyWhy::ModifiersHeld;
-        return clipboard_only(text, keep, clip, input, ours, why);
+        return clipboard_only(&first.text, keep, clip, input, ours, why);
     }
-    if fg.elevated {
-        return clipboard_only(text, keep, clip, input, ours, ClipboardOnlyWhy::Elevated);
-    }
-    let plan = plan(paste, &fg);
-    let pace = type_pace(paste, &fg);
-    if plan.mode == PasteMode::Type {
-        let by_rule = rule_for(&paste.rules, &fg.app).is_some_and(|r| r.mode.is_some());
-        let why = if by_rule {
-            TypedWhy::Rule
-        } else {
-            TypedWhy::Mode
-        };
-        return type_text(text, why, pace, input, report);
+    if let Some(outcome) = without_chord(&first, keep, clip, input, ours, report) {
+        return outcome;
     }
     // Read before the snapshot: a copy in between only makes the snapshot newer.
     let before = clip.sequence();
     let mut saved = match snapshot(clip) {
         Ok(saved) => saved,
-        Err(why) => return type_text(text, why, pace, input, report),
+        Err(why) => return type_text(&first.text, why, first.pace, input, report),
     };
-    let deadline = clip.now() + HISTORY_BUDGET + plan.restore_delay;
+    let deadline = clip.now() + HISTORY_BUDGET + first.plan.restore_delay;
     let excluded = clip.is_excluded(&saved);
+    let pushed = ours.pushed;
     let room = make_room(keep, ours, before, excluded, deadline, clip, input);
-    if clip.sequence() != before {
-        // The user copied while the history work ran: that copy is what goes back (make_room
-        // already kept the dictation out of Win+V).
-        let Ok(newer) = snapshot(clip) else {
-            return type_text(text, TypedWhy::ChangedDuringHistory, pace, input, report);
-        };
-        saved = newer;
+    // The user copied while the history work ran: that copy is what goes back (make_room already
+    // kept the dictation out of Win+V).
+    let newer = (clip.sequence() != before).then(|| snapshot(clip));
+    // The history work can take seconds and the user may be in another window by now: a line break
+    // pasted into cmd.exe would run a command, an elevated window would drop the chord.
+    let now = target(text, paste, input);
+    // Counted only by the write below: a delivery without the chord writes nothing for this room.
+    let counted = ours.pushed;
+    ours.pushed &= pushed;
+    if let Some(outcome) = without_chord(&now, keep, clip, input, ours, report) {
+        return outcome;
     }
+    match newer {
+        Some(Ok(newer)) => saved = newer,
+        Some(Err(_)) => {
+            let why = TypedWhy::ChangedDuringHistory;
+            return type_text(&now.text, why, now.pace, input, report);
+        }
+        None => {}
+    }
+    ours.pushed = counted;
+    let (text, plan) = (now.text.as_ref(), now.plan);
     let Ok(seq) = clip.set_pasted(text, room.in_history(keep)) else {
         // The set may have emptied the clipboard: put the user's data back.
         let _ = clip.restore(&saved, false);
@@ -1082,7 +1131,9 @@ fn clipboard_only(
     PasteOutcome::ClipboardOnly(why)
 }
 
-/// Types `text` in chunks of [`chunk_end`], `pace.gap` apart, reporting progress after each.
+/// Types `text` in chunks of [`chunk_end`], `pace.gap` apart, reporting progress after each. Stops
+/// with [`PasteOutcome::Failed`] once another window is in front: at the safe pace a long text
+/// takes seconds, and its rest must not land in a chat the user opened meanwhile.
 fn type_text(
     text: &str,
     why: TypedWhy,
@@ -1097,10 +1148,15 @@ fn type_text(
     let text = one_line(text);
     let units: Vec<u16> = text.encode_utf16().collect();
     let total = units.len();
+    // The window only: an autocomplete popup moves the focused control within it.
+    let window = input.focus().map(|f| f.window);
     let mut from = 0;
     while from < total {
         if from > 0 {
             input.sleep(pace.gap);
+            if input.focus().map(|f| f.window) != window {
+                return PasteOutcome::Failed;
+            }
         }
         let end = chunk_end(&units, from, pace.units_per_call);
         if input.send_units(&units[from..end]).is_err() {

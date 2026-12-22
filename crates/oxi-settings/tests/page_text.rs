@@ -1,5 +1,12 @@
 //! Text page under the testing backend, on a temporary Layout with synthetic files.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fmt::Write as _;

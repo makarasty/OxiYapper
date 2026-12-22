@@ -227,7 +227,7 @@ pub enum WordsFailure {
     NoAudio,
     /// The model is not downloaded or would not load.
     ModelMissing,
-    /// The run gave no times (nothing heard, or whisper failed).
+    /// The run gave no times (nothing heard, or whisper failed), or the words do not fit one line.
     Failed,
 }
 
@@ -397,7 +397,7 @@ impl Attention {
             Self::SoundFailed { stop: true, .. } => {
                 (SettingsPage::Audio, Some(SettingsTab::StopSound))
             }
-            // shortcut: the output and the done, cancel and error sounds have no tab of their
+            // Known limit: the output and the done, cancel and error sounds have no tab of their
             // own yet; point them at their own tab once the Audio page has one.
             Self::SoundFailed { stop: false, .. } => {
                 (SettingsPage::Audio, Some(SettingsTab::StartSound))
@@ -681,6 +681,25 @@ pub fn encode<T: Serialize>(msg: &T) -> String {
     });
     line.push('\n');
     line
+}
+
+/// [`encode`] for a push. Timed words of a recording of about two hours pass [`MAX_LINE`]; the
+/// window would skip such a line and wait for its answer for ever, so it is told there are none.
+pub fn encode_push(push: &Push) -> String {
+    let line = encode(push);
+    match push {
+        // The closing newline does not count.
+        Push::HistoryWords { run, id, .. } if line.len() > MAX_LINE + 1 => {
+            encode(&Push::HistoryWords {
+                run: *run,
+                id: id.clone(),
+                result: WordsResult::Unavailable {
+                    why: WordsFailure::Failed,
+                },
+            })
+        }
+        _ => line,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

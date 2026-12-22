@@ -91,8 +91,11 @@ pub fn contrast(a: Rgb, b: Rgb) -> f64 {
 pub fn mix(from: Rgb, to: Rgb, t: f64) -> Rgb {
     let channel = |lo: u8, hi: u8| {
         let (lo, hi) = (f64::from(lo), f64::from(hi));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        // 0..=255 by construction
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0..=255 by construction"
+        )]
         let v = (lo + (hi - lo) * t + 0.5).floor() as u8;
         v
     };

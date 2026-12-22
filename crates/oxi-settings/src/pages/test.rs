@@ -367,7 +367,7 @@ struct Run {
     judge: Option<SettingsSet>,
     /// The new recording whose audio the daemon holds.
     ///
-    /// shortcut: with several new recordings each set sends each one again; keep them per id on the
+    /// Known limit: with several new recordings each set sends each one again; keep them per id on the
     /// daemon if long recordings make that slow.
     held: Option<usize>,
     language: Language,
@@ -468,7 +468,7 @@ impl PageState {
     /// Asks the daemon for the newest history recordings, while this page is open: a reload or a
     /// reconnect with another page open asks nothing.
     ///
-    /// shortcut: only the first page the daemon gives; ask with `older_than` when people pick
+    /// Known limit: only the first page the daemon gives; ask with `older_than` when people pick
     /// recordings older than that.
     fn list_history(&self) {
         if self.open() && self.history_on() && self.ctx.ipc.link() == Link::Online {

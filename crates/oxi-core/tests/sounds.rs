@@ -1,5 +1,12 @@
 //! Sound choices from the outside: the legacy ids per role and the Off choice of every role.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::config::{ConfigFile, Sounds};
 use oxi_core::machine::Sound;
 use oxi_core::sounds::{Builtin, Choice, OFF};

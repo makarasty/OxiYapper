@@ -1,6 +1,13 @@
 //! Hotkey page under the testing backend, on a temporary Layout. The capture tests against the
 //! fake daemon link live in `src/pages/hotkey.rs`: `open` there makes its own offline link; here the link is a fake that stays online.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;

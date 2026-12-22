@@ -1,5 +1,12 @@
 //! Paste algorithm (ARCHITECTURE 10) against fake clipboard and input that log every call.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -215,6 +222,8 @@ fn normal_paste_snapshots_sets_sends_waits_checks_and_restores() {
             Call::Seq,
             Call::Snapshot,
             Call::Seq,
+            // Again right before the set: the user may have changed windows meanwhile.
+            Call::Foreground,
             Call::KeepInHistory(true),
             Call::Set("hi ".into()),
             ctrl_v(),

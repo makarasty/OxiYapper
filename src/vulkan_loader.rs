@@ -8,6 +8,9 @@
 //! `vkGetInstanceProcAddr` that knows only `vkEnumerateInstanceVersion`, and that one returns
 //! `VK_ERROR_INITIALIZATION_FAILED`: vulkan-hpp throws `vk::SystemError`, ggml catches it and
 //! registers no Vulkan backend, so the device list is empty and whisper runs on CPU.
+//!
+//! The other delay-loaded DLLs are parts of Windows: for them the hook keeps the helper's default,
+//! an exception that ends the process.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null;
@@ -17,7 +20,7 @@ const DLI_FAIL_GET_PROC: u32 = 4;
 const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
 
 /// `DelayLoadInfo` of `delayimp.h`, with `DelayLoadProc` flattened (same layout).
-#[allow(dead_code)] // filled by the helper; only the names are read
+#[allow(dead_code, reason = "filled by the helper; only the names are read")]
 #[repr(C)]
 struct DelayLoadInfo {
     cb: u32,
@@ -35,7 +38,7 @@ struct DelayLoadInfo {
 type Hook = unsafe extern "system" fn(u32, *const DelayLoadInfo) -> *const c_void;
 
 /// Read by the delay-load helper (`delayimp.lib`) when a delay-loaded DLL or function is missing.
-#[allow(non_upper_case_globals)] // name fixed by delayimp.h
+#[allow(non_upper_case_globals, reason = "name fixed by delayimp.h")]
 #[used]
 #[unsafe(no_mangle)]
 static __pfnDliFailureHook2: Hook = failure_hook;

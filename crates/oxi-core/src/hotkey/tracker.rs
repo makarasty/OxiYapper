@@ -155,7 +155,7 @@ impl Tracker {
         }
     }
 
-    // shortcut: codes >= OTHER_CODES are not tracked, so their repeats count as fresh downs;
+    // Known limit: codes >= OTHER_CODES are not tracked, so their repeats count as fresh downs;
     // no current OS sends one (VK < 256, evdev KEY_MAX 0x2ff).
     fn other_held(&self, code: u16) -> bool {
         code < OTHER_CODES && self.other_down[usize::from(code / 64)] & (1 << (code % 64)) != 0

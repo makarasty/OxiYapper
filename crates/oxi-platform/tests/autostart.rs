@@ -1,5 +1,12 @@
 //! Autostart register, query and unregister under a temp entry name, never the app's own
 //! [`autostart::NAME`]. The entry is removed on drop, even when an assert fails.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use oxi_platform::autostart;

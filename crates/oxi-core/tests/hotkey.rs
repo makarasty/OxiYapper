@@ -1,5 +1,12 @@
 //! Hotkey core: key names, chord parsing, and the hook's verdict per key event.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::hotkey::{Chord, ChordError, Ctx, Key, KeyId, KeyInput, Tracker, Verdict};
 use oxi_core::machine::Event;
 use proptest::prelude::*;

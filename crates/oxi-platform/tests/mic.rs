@@ -1,5 +1,12 @@
 //! Real default microphone. Runs only with `OXI_MIC_TEST=1`; audio is never written to disk.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 

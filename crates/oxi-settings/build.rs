@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a build script fails the build by panicking"
+)]
+
 fn main() {
     // The tests find elements by accessible label, which needs Slint's debug info; release
     // builds stay without it.

@@ -22,7 +22,7 @@ use crate::ipc::{Event, Link, Subscription};
 use crate::{AppWindow, Ctx, Page, report};
 
 /// How often a running capture checks that its page is still shown.
-// shortcut: the shell has no page-changed callback and a rail click leaves the focus on the
+// Known limit: the shell has no page-changed callback and a rail click leaves the focus on the
 // board, so leaving the page is polled while capturing; use the callback once the shell has one.
 const WATCH: Duration = Duration::from_millis(100);
 
@@ -102,7 +102,7 @@ pub fn bind(window: &AppWindow, ctx: &Ctx) {
     s.on_apply(move || p.apply());
     let p = picker.clone();
     s.on_focused(move |on| p.capture(on));
-    let p = picker.clone();
+    let p = picker;
     s.on_key_clicked(move |name| {
         if let Some(key) = Key::from_name(&name) {
             p.clicked(key);
@@ -416,8 +416,9 @@ fn hold_gap_ms(v: f32) -> u32 {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )] // clamped whole ms, far below f32's 2^24
+        clippy::cast_precision_loss,
+        reason = "clamped whole ms, far below f32's 2^24"
+    )]
     let ms = v.clamp(0.0, *range.end() as f32).round() as u32;
     if ms == 0 { 0 } else { ms.max(*range.start()) }
 }

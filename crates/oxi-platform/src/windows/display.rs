@@ -39,7 +39,7 @@ pub fn work_area() -> io::Result<(Rect, f32)> {
         w: right - left,
         h: bottom - top,
     };
-    #[allow(clippy::cast_precision_loss)] // a DPI is a few hundred
+    #[allow(clippy::cast_precision_loss, reason = "a DPI is a few hundred")]
     Ok((work, dpi as f32 / 96.0))
 }
 

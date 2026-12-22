@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::config::{
     AppLanguage, Audio, CURRENT_VERSION, Config, ConfigError, ConfigFile, MIGRATIONS, Migration,
     OverlayPosition, PasteMode, PasteRule, Theme,

@@ -1,7 +1,13 @@
 //! Embeds the app icon and the application manifest (`assets/oxi.rc`) into the Windows
-//! executable, and delay-loads `vulkan-1.dll`, `dxgi.dll` and `pdh.dll` (below). `assets/oxi.ico` is drawn by
+//! executable, and delay-loads the system DLLs listed below. `assets/oxi.ico` is drawn by
 //! `oxi_platform::draw::logo`; regenerate it with
 //! `cargo test -p oxi-platform --test draw regen_icons -- --ignored`.
+
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a build script fails the build by panicking"
+)]
 
 fn main() {
     for file in ["assets/oxi.rc", "assets/oxi.ico", "assets/oxi.manifest"] {
@@ -23,6 +29,22 @@ fn main() {
     if msvc {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:dxgi.dll");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:pdh.dll");
+        // Windows looks for a static import that is not a KnownDLL beside the exe first, so a DLL
+        // dropped into Downloads would run as the user. Delay-loaded, these load after `main` has
+        // limited the search to System32. build-windows.yml fails on a new unlisted static import.
+        for dll in [
+            "d3d12",
+            "d3dcompiler_47",
+            "dwmapi",
+            "dwrite",
+            "mmdevapi",
+            "opengl32",
+            "uiautomationcore",
+            "uxtheme",
+            "wtsapi32",
+        ] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+        }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 }

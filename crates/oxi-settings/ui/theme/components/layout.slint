@@ -337,7 +337,7 @@ export component Row inherits Rectangle {
     // A title from the user (an app name): one line, cut, the whole of it on hover (UI rules 1, 28).
     in property <bool> elide;
     // The whole of what the control shows (a device name in a Combo): on hover when it is cut
-    // (UI rule 28). shortcut: "cut" is measured against the column less the Combo's arrow and
+    // (UI rule 28). Known limit: "cut" is measured against the column less the Combo's arrow and
     // padding, not the Combo's own text box; fine while the Combo fills the column.
     in property <string> full-text;
     // No controls: the text takes the control column too, not wrapping beside an empty one.
@@ -684,7 +684,7 @@ export component ScrollView {
     box := ScrollBox {
         width: root.width;
         height: root.height;
-        // shortcut: the gutter is reserved from the height at full width; content that only
+        // Known limit: the gutter is reserved from the height at full width; content that only
         // overflows once narrowed by the gutter shows no bar, fine for card pages.
         content-height: max(root.height, root.content-h);
         body := VerticalLayout {

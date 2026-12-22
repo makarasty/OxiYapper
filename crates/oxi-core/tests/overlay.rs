@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::audio::Level;
 use oxi_core::config::{Overlay, OverlayPosition as P};
 use oxi_core::machine::{Notice, OverlayState, Phase};
@@ -32,7 +39,7 @@ fn place_all_positions_all_scales_on_second_monitor() {
         h: 1360,
     };
     for scale in [1.0_f32, 1.5, 2.0] {
-        #[allow(clippy::cast_possible_truncation)] // small test sizes
+        #[allow(clippy::cast_possible_truncation, reason = "small test sizes")]
         let dip = |v: i32| (v as f32 * scale).round() as i32;
         let (w, h, m) = (dip(PILL_W_DIP), dip(PILL_H_DIP), dip(MARGIN_DIP));
         let (left, right) = (work.x + m, work.x + work.w - w - m);

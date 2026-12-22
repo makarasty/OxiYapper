@@ -237,7 +237,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
     }
     Ok(Args {
         dir: dir.with_context(|| format!("no directory given\n{USAGE}"))?,
-        // shortcut: no default model, the models dir needs the platform paths (M4); add then.
+        // Known limit: no default model, the models dir needs the platform paths (M4); add then.
         // A `--models` run has no single model; the first stands in for the shared checks.
         model: model
             .or_else(|| models.first().cloned())
@@ -298,7 +298,13 @@ fn parse_bands(value: &str) -> Result<Vec<Band>> {
 
 /// MiB of GPU memory in use, from `nvidia-smi`; `None` when the tool is missing.
 fn vram_mib() -> Option<u32> {
-    let out = std::process::Command::new("nvidia-smi")
+    // By bare name Windows would run an `nvidia-smi.exe` dropped beside this exe first.
+    let tool = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\nvidia-smi.exe")
+    } else {
+        PathBuf::from("nvidia-smi")
+    };
+    let out = std::process::Command::new(tool)
         .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
         .output()
         .ok()?;

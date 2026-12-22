@@ -840,7 +840,7 @@ impl State {
             r.kind = Kind::Locked;
             self.bounce_from = Some(now);
             // A lock is never silent: the start sound again, now the second one in a row.
-            // shortcut: no sound role of its own; a `Sound::Locked` needs the daemon player and config schema.
+            // Known limit: no sound role of its own; a `Sound::Locked` needs the daemon player and config schema.
             fx.push(Effect::Play(Sound::Start));
         } else if held < self.cfg.tap_max && r.continues.is_empty() {
             // A tap makes "Thank you." hallucinations: throw it away. A shortcut is no tap.

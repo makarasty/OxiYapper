@@ -408,7 +408,7 @@ fn merge_rules(old: &mut Item, new: &Item) {
     };
     match old {
         Item::ArrayOfTables(old) => {
-            // shortcut: a kept `[[...]]` rule keeps its place in the file, so a reordered list
+            // Known limit: a kept `[[...]]` rule keeps its place in the file, so a reordered list
             // prints in file order; fine while rules are keyed by app, not by position.
             let mut pool: Vec<Option<Table>> = old.iter().cloned().map(Some).collect();
             let mut out = ArrayOfTables::new();

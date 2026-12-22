@@ -370,7 +370,7 @@ fn is_punctuation(c: char) -> bool {
 /// Lowercase words without punctuation, yo folded to ye. An apostrophe joins (`don't` is one
 /// word); any other punctuation separates (`кто-то` and `кто то` match).
 ///
-/// shortcut: words are split on spaces, so unspaced CJK text is one word per line; split by
+/// Known limit: words are split on spaces, so unspaced CJK text is one word per line; split by
 /// character when a CJK phrase set is added.
 pub fn words(text: &str) -> Vec<String> {
     let fold = |c| if c == 'ё' { 'е' } else { c };

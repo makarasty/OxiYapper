@@ -26,7 +26,10 @@ use super::hook::INJECT_TAG;
 const START_BLOCKER_VK: u16 = 0xE8;
 
 /// The one table: a key's VK code and whether Windows flags it extended (`LLKHF_EXTENDED`).
-#[allow(clippy::too_many_lines)] // one arm per key: the exhaustive match is the table
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per key: the exhaustive match is the table"
+)]
 pub const fn vk(key: Key) -> (u16, bool) {
     match key {
         Key::Esc => (VK_ESCAPE, false),
@@ -150,7 +153,7 @@ pub const fn vk(key: Key) -> (u16, bool) {
 
 /// The key a hook event is about. The exact `(vk, extended)` pair wins; otherwise the VK alone,
 /// because other tools inject Win or arrows without the extended flag.
-// shortcut: with NumLock off the numpad sends Home, arrows and friends, so it reads as those keys;
+// Known limit: with NumLock off the numpad sends Home, arrows and friends, so it reads as those keys;
 // map by scan code if a numpad chord must work with NumLock off.
 pub fn key_id(code: u16, extended: bool) -> KeyId {
     Key::ALL

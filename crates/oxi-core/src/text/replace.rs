@@ -13,7 +13,7 @@ pub struct ParsedRules {
     pub bad_lines: Vec<usize>,
 }
 
-// shortcut: first char of the lowercase mapping, so a few special letters (U+0130) fold
+// Known limit: first char of the lowercase mapping, so a few special letters (U+0130) fold
 // imperfectly; upgrade to full case folding if a user rule needs one.
 fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)

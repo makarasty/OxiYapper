@@ -19,7 +19,7 @@ use oxi_platform::ipc::{Client, Error, default_name};
 /// How long the worker waits on the pipe before it looks at the commands again. Pushes wake
 /// it at once; only a request from a page can wait this long (the first one after idle), and
 /// each wait costs a watchdog thread in `Conn::recv` on Windows.
-// shortcut: `Conn` cannot be split into a reader and a writer, so a timed-out `recv` is
+// Known limit: `Conn` cannot be split into a reader and a writer, so a timed-out `recv` is
 // retried instead of dropping the connection; split it in oxi-platform if the latency matters.
 const POLL: Duration = Duration::from_millis(250);
 /// `Hello` write and reply, and the wait for the old daemon to close on a restart.
@@ -217,6 +217,45 @@ fn refuse_test_instance(suffix: Option<&std::ffi::OsStr>) -> io::Result<()> {
         return Err(io::Error::other("test instance: no daemon is started"));
     }
     Ok(())
+}
+
+/// How long a second settings process waits for the first to end before it leaves the window to
+/// it. A window that is closing saves first: the daemon gives it 1.5 s on an update or a quit.
+#[cfg(windows)]
+const TAKEOVER: Duration = Duration::from_secs(2);
+
+/// This process's right to be the settings window; `None` when another one is open and the
+/// daemon was asked to raise it. The daemon keeps one settings connection, so two windows would
+/// take it from each other for ever. An error is the reason the open window was not raised.
+#[cfg(windows)]
+pub(crate) fn claim_window() -> io::Result<Option<oxi_platform::os::instance::Instance>> {
+    let name = default_name()?;
+    claim_window_at(&name, TAKEOVER, || {
+        // This launch has the user's input; the daemon can only pass on a permission it was given.
+        let _ = oxi_platform::os::foreground::allow_any();
+        oxi_platform::ipc::forward_open_settings(&name)
+    })
+}
+
+#[cfg(windows)]
+fn claim_window_at(
+    name: &str,
+    takeover: Duration,
+    raise: impl FnOnce() -> Result<(), Error>,
+) -> io::Result<Option<oxi_platform::os::instance::Instance>> {
+    let claim = |wait| oxi_platform::os::instance::Instance::acquire(name, "settings", wait);
+    if let Some(claimed) = claim(Duration::ZERO)? {
+        return Ok(Some(claimed));
+    }
+    let raised = raise();
+    // The other window may be closing: the daemon still answers for it, and leaving now would
+    // leave the user with none.
+    match claim(takeover)? {
+        Some(claimed) => Ok(Some(claimed)),
+        None => raised.map(|()| None).map_err(|e| {
+            io::Error::other(format!("settings is already open and was not raised: {e}"))
+        }),
+    }
 }
 
 /// `current_exe` with no argument is the daemon.
@@ -549,7 +588,7 @@ impl Drop for Subscription {
 
 thread_local! {
     /// The `Ipc` started on this (UI) thread; worker events are delivered to it.
-    // shortcut: one started link per UI thread, which is all the settings window has.
+    // Known limit: one started link per UI thread, which is all the settings window has.
     static CURRENT: RefCell<Weak<Inner>> = const { RefCell::new(Weak::new()) };
 }
 
@@ -683,6 +722,57 @@ mod tests {
     fn a_test_instance_starts_no_daemon() {
         assert!(refuse_test_instance(Some("probe".as_ref())).is_err());
         assert!(refuse_test_instance(None).is_ok());
+    }
+
+    /// Holds the settings window of `name` on a thread of its own, as another process does, until
+    /// the returned sender is dropped.
+    #[cfg(windows)]
+    fn other_window(name: &str) -> (Sender<()>, thread::JoinHandle<()>) {
+        let (close, closed) = mpsc::channel::<()>();
+        let (opened, open) = mpsc::channel();
+        let name = name.to_owned();
+        let window = thread::spawn(move || {
+            let held = claim_window_at(&name, Duration::ZERO, || Ok(())).unwrap();
+            opened.send(held.is_some()).unwrap();
+            let _ = closed.recv();
+        });
+        assert!(open.recv().unwrap());
+        (close, window)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claim_window_raises_the_open_one_and_leaves() {
+        let name = format!("oxi-settings-open-{}", std::process::id());
+        let (close, window) = other_window(&name);
+        let raised = Cell::new(0);
+        let second = claim_window_at(&name, Duration::from_millis(50), || {
+            raised.set(raised.get() + 1);
+            Ok(())
+        });
+        assert!(second.unwrap().is_none());
+        assert_eq!(raised.get(), 1);
+        let unraised = claim_window_at(&name, Duration::ZERO, || Err(Error::Busy));
+        assert!(
+            unraised.is_err(),
+            "the user is told, not left without a word"
+        );
+        drop(close);
+        window.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claim_window_takes_over_from_a_closing_one() {
+        let name = format!("oxi-settings-closing-{}", std::process::id());
+        let (close, window) = other_window(&name);
+        // The daemon answers for the old window, which ends right after.
+        let second = claim_window_at(&name, Duration::from_secs(20), || {
+            drop(close);
+            Ok(())
+        });
+        assert!(second.unwrap().is_some());
+        window.join().unwrap();
     }
 
     #[test]

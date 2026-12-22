@@ -7,7 +7,7 @@ use std::path::Path;
 use directories::BaseDirs as OsDirs;
 use oxi_core::paths::{self, BaseDirs, Layout, Os, PORTABLE_MARKER};
 
-// shortcut: placeholder id, ROADMAP M12 fixes the real one; it is frozen after the first release.
+// Known limit: placeholder id, ROADMAP M12 fixes the real one; it is frozen after the first release.
 const BUNDLE_ID: &str = "io.github.makarasty.OxiYapper";
 
 /// The layout for this run: portable when the `portable` marker sits next to the exe.

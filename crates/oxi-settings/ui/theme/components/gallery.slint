@@ -220,7 +220,7 @@ export component CardGrid {
         for row in root.rows: Rectangle {
             y: row * root.row-height;
             height: root.row-height;
-            // shortcut: an empty `Tile` draws frame, fill, badge and ring, and the content goes on top, because
+            // Known limit: an empty `Tile` draws frame, fill, badge and ring, and the content goes on top, because
             // `Tile` wraps and always tints; move elide and `picture` into `Tile` when tiles.slint is in scope.
             for col in min(root.cols, root.total - row * root.cols): tile := Tile {
                 property <int> i: row * root.cols + col;

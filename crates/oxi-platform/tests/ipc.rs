@@ -1,5 +1,12 @@
 //! Local socket: single instance, round trip, oversized line, owner-only pipe.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::io;
 use std::thread;
 use std::time::Duration;

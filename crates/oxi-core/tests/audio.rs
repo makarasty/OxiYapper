@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::audio::{
     AudioError, CHUNK_SAMPLES, MAX_GAIN_DB, PEAK_LIMIT, Pipeline, SAMPLE_RATE, TARGET_RMS_DBFS,
     downmix, level, process, samples_for, synthetic_voice,

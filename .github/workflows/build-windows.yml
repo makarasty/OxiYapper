@@ -38,7 +38,7 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install Vulkan SDK
-        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         with:
           vulkan_version: 1.4.328.1
           install_runtime: true
@@ -63,7 +63,11 @@ jobs:
           [ "$out" = "OxiYapper $VERSION" ] || { echo "::error::--version says '$out', expected 'OxiYapper $VERSION'"; exit 1; }
       # GPU drivers install vulkan-1.dll; without one the exe must still start and run on CPU
       # (build.rs delay-loads it, src/vulkan_loader.rs handles its absence).
-      - name: vulkan-1.dll is delay-loaded
+      # Any other static import must be one Windows never takes from the exe's folder: a KnownDLL (or
+      # a dependency of one: ntdll, bcryptprimitives), an API set, or comctl32 (side by side, by the
+      # manifest). The rest is delay-loaded in build.rs, else a DLL dropped beside the exe in Downloads
+      # runs as the user. The C++ runtime (*140*) is the known exception: the zip ships it.
+      - name: Static imports are safe from DLL planting, vulkan-1.dll is delay-loaded
         shell: bash
         run: |
           dumpbin=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
@@ -76,6 +80,11 @@ jobs:
             echo "::error::vulkan-1.dll is a static import: the exe will not start without a Vulkan driver"; exit 1
           fi
           grep -qi 'vulkan-1\.dll' <<<"$delayed" || { echo "::error::vulkan-1.dll is not in the delay-load imports"; exit 1; }
+          names=$(grep -ioE '[^ ]+\.dll' <<<"$static" | tr '[:upper:]' '[:lower:]' | sort -u)
+          grep -qx 'kernel32\.dll' <<<"$names" || { echo "::error::no static imports found, dumpbin output changed?"; exit 1; }
+          allowed='api-ms-win-[a-z0-9-]+|(msvcp|vcruntime)140(_[0-9])?|advapi32|bcryptprimitives|combase|comctl32|gdi32|imm32|kernel32|ntdll|ole32|oleaut32|setupapi|shell32|shlwapi|user32|ws2_32'
+          bad=$(grep -vxE "($allowed)\.dll" <<<"$names" || true)
+          [ -z "$bad" ] || { echo "::error::static imports that can be planted beside the exe, delay-load them in build.rs:" $bad; exit 1; }
       - name: Package
         shell: bash
         env:

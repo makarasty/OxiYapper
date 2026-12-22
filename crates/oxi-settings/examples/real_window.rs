@@ -27,6 +27,12 @@
 //!   banner's Start.
 //! - `OXI_SHOT_SEARCH=<text>`: the settings search popup open with `text` in its field.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 // No console: a console exe started by the script shares the caller's console and was killed
 // from outside in about 1 run of 40 (exit 0xC000013A, or 0xC0000142 while attaching to it). The
 // script's stderr redirect still works without one.
@@ -313,7 +319,10 @@ impl Drop for TempDir {
     }
 }
 
-#[allow(clippy::too_many_lines)] // one linear setup script; splitting it hides the order
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear setup script; splitting it hides the order"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut idle = None;
@@ -428,7 +437,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|a| Device {
                             name: "Vulkan0".into(),
                             description: a.name,
-                            // shortcut: ggml says integrated for the daemon; DXGI has no kind, so
+                            // Known limit: ggml says integrated for the daemon; DXGI has no kind, so
                             // under 1 GiB of own memory counts as shared (UHD shows 128 MB).
                             uma: a.vram < 1 << 30,
                         })

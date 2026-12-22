@@ -2,6 +2,8 @@
 //! one dictation and never loses an entry of the user's, against a clipboard that models the OS
 //! history (a write with `in_history` puts a new entry on top; a full history drops its oldest).
 
+use std::cell::Cell;
+
 use super::*;
 
 /// Data the fake treats as an image: no text, shown in history as a non-text entry.
@@ -15,7 +17,10 @@ const TIMED_OUT: ClipError = ClipError::Os {
 };
 
 /// A clipboard with a Win+V list. Restoring writes the user's data again, as the OS does.
-#[allow(clippy::struct_excessive_bools)] // reason: a test fake; each flag is one independent fault switch
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "a test fake; each flag is one independent fault switch"
+)]
 struct HistClip {
     current: String,
     /// Win+V, newest first: (id, data). Never longer than [`HISTORY_CAP`].
@@ -271,6 +276,12 @@ struct Keys {
     app: Option<&'static str>,
     /// The foreground window as a classic console.
     console: Console,
+    /// The window in front from the second look on: app, elevated, console.
+    later: Option<(&'static str, bool, Console)>,
+    /// Looks at the foreground window so far.
+    reads: Cell<u32>,
+    /// Another window comes to the front after this many `send_units` calls.
+    leave_after: Option<usize>,
     typed: Option<String>,
     /// Every `send_units` batch, in order.
     sent: Vec<Vec<u16>>,
@@ -284,13 +295,29 @@ impl Input for Keys {
         self.held
     }
     fn foreground(&self) -> Foreground {
-        Foreground {
-            app: self.app.unwrap_or("notepad.exe").into(),
-            elevated: self.elevated,
-        }
+        self.foreground_console().0
     }
     fn foreground_console(&self) -> (Foreground, Console) {
-        (self.foreground(), self.console.clone())
+        let first = self.reads.replace(self.reads.get() + 1) == 0;
+        let (app, elevated, console) = match &self.later {
+            Some(later) if !first => later.clone(),
+            _ => (
+                self.app.unwrap_or("notepad.exe"),
+                self.elevated,
+                self.console.clone(),
+            ),
+        };
+        let app = app.into();
+        (Foreground { app, elevated }, console)
+    }
+    /// The control changes with every batch, as with autocomplete popups.
+    fn focus(&mut self) -> Option<Focus> {
+        let sent = self.sent.len();
+        Some(Focus {
+            window: 1 + usize::from(self.leave_after.is_some_and(|n| sent >= n)),
+            control: sent,
+            keys: 0,
+        })
     }
     fn send_chord(&mut self, _: &[Key]) -> Result<(), InputBlocked> {
         Ok(())
@@ -1326,6 +1353,83 @@ fn paste_typing_blocked_on_the_third_call_fails_and_sends_nothing_after() {
     assert_eq!(out, PasteOutcome::Failed);
     assert_eq!(keys.sent.len(), 2);
     assert!(!steps.contains(&PasteStep::Landed));
+}
+
+/// The rest of a long dictation never goes to the window the user switched to.
+#[test]
+fn paste_typing_stops_when_another_window_comes_to_the_front() {
+    let mut keys = Keys {
+        leave_after: Some(2),
+        ..Keys::default()
+    };
+    let cfg = type_mode(TypeSpeed::Safe);
+    let (out, steps) = with_steps("private", &cfg, &mut HistClip::new("c"), &mut keys);
+    assert_eq!(out, PasteOutcome::Failed);
+    assert_eq!(keys.typed.as_deref(), Some("pr"));
+    assert!(!steps.contains(&PasteStep::Landed));
+}
+
+/// The user changed windows during the history work: the window in front when the clipboard is
+/// written decides. Win+V is full, so each case also shows its one push-out is counted by a write
+/// only.
+#[test]
+fn a_paste_follows_the_window_in_front_after_the_history_work() {
+    let cmd = Console::Classic {
+        shell: "cmd.exe".into(),
+        descendants: Vec::new(),
+    };
+    let elevated = PasteOutcome::ClipboardOnly(ClipboardOnlyWhy::Elevated);
+    // (window, outcome, newest Win+V entry, clipboard after, entries pushed out)
+    for (later, want, top, current, pushed) in [
+        (
+            ("cmd.exe", false, cmd),
+            PasteOutcome::Pasted,
+            "dir next",
+            "my copy",
+            1,
+        ),
+        (
+            ("admin.exe", true, Console::None),
+            elevated,
+            "dir\nnext",
+            "dir\nnext",
+            1,
+        ),
+        (
+            ("mstsc.exe", false, Console::None),
+            PasteOutcome::Typed,
+            "my copy",
+            "my copy",
+            0,
+        ),
+    ] {
+        let app = later.0;
+        let mut clip = HistClip::with_entries(25, "my copy");
+        let mut ours = OurEntries {
+            seq: Some(clip.seq),
+            ..OurEntries::default()
+        };
+        let mut keys = Keys {
+            later: Some(later),
+            ..Keys::default()
+        };
+        let cfg = Paste::default();
+        let out = paste_with(
+            "dir\nnext",
+            &cfg,
+            &mut clip,
+            &mut keys,
+            &mut ours,
+            &mut |_| {},
+        );
+        assert_eq!(out, want, "{app}");
+        assert_eq!(clip.texts()[0], top, "{app}");
+        assert_eq!(clip.current, current, "{app}");
+        assert_eq!(clip.evicted, pushed, "{app}");
+        assert_eq!(ours.pushed, pushed == 1, "{app}");
+        let typed = (want == PasteOutcome::Typed).then_some("dir next");
+        assert_eq!(keys.typed.as_deref(), typed, "{app}");
+    }
 }
 
 #[test]

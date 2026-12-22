@@ -460,7 +460,8 @@ impl Choice {
 #[must_use]
 pub fn is_plain_local_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    if text.starts_with(r"\\") || text.starts_with("//") {
+    // Windows takes either slash in either place for a UNC path (`\/nas\a.wav`).
+    if text.chars().take_while(|c| matches!(c, '/' | '\\')).count() > 1 {
         return false;
     }
     // A colon is only the drive letter's.
@@ -1102,6 +1103,8 @@ mod tests {
             r"\\nas\share\a.wav",
             r"\\?\C:\a.wav",
             "//nas/share/a.wav",
+            r"\/nas\a.wav",
+            r"/\nas\a.wav",
             r"C:\a.wav:stream",
             "con.wav",
             "Com1.wav",

@@ -1,6 +1,13 @@
 //! Table tests for ARCHITECTURE section 11 items 1-12 (and the few neighbours they touch),
 //! with time driven by hand.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::audio::DETECTOR_LATENCY;
 use oxi_core::config::Config;
 use oxi_core::device::DeviceChoice;

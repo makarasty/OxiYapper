@@ -578,7 +578,7 @@ impl Mark {
     fn tray(side: f32) -> Self {
         let mut m = Self::new(side / 200.0, 28.0, side);
         // Each pair: (outer, inner) in pixels; the grid gives 0.4 and 0.2 of the side.
-        #[allow(clippy::float_cmp)] // side is one of the whole tray sizes
+        #[allow(clippy::float_cmp, reason = "side is one of the whole tray sizes")]
         let radii = [
             (16.0, 6.5, 3.0),
             (20.0, 8.0, 3.75),
@@ -727,8 +727,11 @@ impl<'f> Label<'f> {
                 if px < 0.0 || py < 0.0 || px >= right.min(width as f32) || py >= height as f32 {
                     return;
                 }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                // in range: checked above; coverage is 0..=1
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "in range: checked above; coverage is 0..=1"
+                )]
                 let (at, add) = (
                     py as usize * width as usize + px as usize,
                     (cover * 255.0).round() as u8,
@@ -768,8 +771,11 @@ impl Bars {
         let bar = (BAR_W * h).round().max(1.0);
         let pitch = bar + (BAR_GAP * h).round().max(1.0);
         let tall = (BAR_MAX * h).round();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        // whole pixels of a pill at most a few hundred high, at least 1
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "whole pixels of a pill at most a few hundred high, at least 1"
+        )]
         let (bar_px, lo, hi) = (
             bar as u32,
             bar.min(tall).max(1.0) as usize,
@@ -798,8 +804,11 @@ impl Bars {
     fn draw(&self, pm: &mut Pixmap, meter: &Meter, clipping: bool) {
         let (bar, pitch) = (self.bar, self.pitch);
         let room = self.right - self.x0 + (pitch - bar);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        // a few dozen bars at most; negative room is 0
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few dozen bars at most; negative room is 0"
+        )]
         let fit = (room / pitch).floor().max(0.0) as usize;
         let len = meter.bars().len();
         let shown = fit.min(len);
@@ -818,8 +827,11 @@ impl Bars {
         for v in meter.bars().skip(len - shown) {
             // Odd or even height to match the bar width, so the bar centres on the dot row.
             let h = (bar + v * (self.tall - bar)).round();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            // whole pixels inside the pill; a height of 0 matches no sprite
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "whole pixels inside the pill; a height of 0 matches no sprite"
+            )]
             if let Some(s) = self.sprites.get((h as usize).wrapping_sub(self.lo)) {
                 blend(pm, s, colour, x as i32, (self.cy - h / 2.0).round() as i32);
             }
@@ -846,11 +858,17 @@ fn blend(dst: &mut Pixmap, cover: &Pixmap, colour: Rgba, x: i32, y: i32) {
             if !(0..dw).contains(&dx) || c == 0 {
                 continue;
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            // inside `dst`: checked above
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "inside `dst`: checked above"
+            )]
             let at = ((dy * dw + dx) * 4) as usize;
             for (d, s) in out[at..at + 4].iter_mut().zip(src) {
-                #[allow(clippy::cast_possible_truncation)] // (255 * 255 + 255) >> 8 is 255
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "(255 * 255 + 255) >> 8 is 255"
+                )]
                 let v = ((u16::from(*d) * (255 - c) + s * c + 255) >> 8) as u8;
                 *d = v;
             }
@@ -859,7 +877,10 @@ fn blend(dst: &mut Pixmap, cover: &Pixmap, colour: Rgba, x: i32, y: i32) {
 }
 
 /// `kind` in the `s`-pixel box at (`x`, `y`): accent shapes, cut-outs in the surface colour.
-#[allow(clippy::too_many_lines)] // one short path per icon, read top to bottom
+#[allow(
+    clippy::too_many_lines,
+    reason = "one short path per icon, read top to bottom"
+)]
 fn draw_icon(pm: &mut Pixmap, kind: Icon, accent: Rgba, x: f32, y: f32, s: f32) {
     let at = Transform::from_row(s, 0.0, 0.0, s, x, y);
     let line = 0.1;
@@ -992,7 +1013,10 @@ fn draw_icon(pm: &mut Pixmap, kind: Icon, accent: Rgba, x: f32, y: f32, s: f32) 
 }
 
 /// A rounded rectangle as one path, so a translucent fill never doubles at the joins.
-#[allow(clippy::many_single_char_names)] // x, y, w, h, r: the usual geometry names
+#[allow(
+    clippy::many_single_char_names,
+    reason = "x, y, w, h, r: the usual geometry names"
+)]
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let mut p = PathBuilder::new();
     push_rounded(&mut p, x, y, w, h, r);
@@ -1000,7 +1024,10 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 }
 
 /// [`rounded`] as one more contour of `p`.
-#[allow(clippy::many_single_char_names)] // x, y, w, h, r, k: the usual geometry names
+#[allow(
+    clippy::many_single_char_names,
+    reason = "x, y, w, h, r, k: the usual geometry names"
+)]
 fn push_rounded(p: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     let k = 0.552_284_8 * r; // cubic control distance of a quarter circle

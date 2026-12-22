@@ -1,5 +1,12 @@
 //! Usage statistics: dates, word count, streaks, heatmap, file format.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 // One module, so `cargo test -p oxi-core stats` selects every test here.
 mod stats {
     use oxi_core::audio::{EdgeStats, Trim};

@@ -2,10 +2,11 @@
 //!
 //! One thread checks a minute after the start, then once a day, and on the System page's "Check
 //! now", while `[system] update_check` is on. A newer release (`oxi_core::update`) with
-//! `auto_update` on is downloaded next to the exe as `<exe>.new`: SHA256 from the release's
+//! `auto_update` on is downloaded next to the exe as `<stem>.new.exe`: SHA256 from the release's
 //! `SHA256SUMS`, then one `--version` run to see that it starts. The swap waits until no dictation
-//! runs ([`Inbox::UpdateReady`], run by the coordinator): `<exe>` is renamed `<stem>.old.exe`
-//! (Windows lets a running exe be renamed), `.new` takes its name, and the daemon quits. A watchdog
+//! and no background job ([`Hold`]) runs ([`Inbox::UpdateReady`], run by the coordinator): `<exe>`
+//! is renamed `<stem>.old.exe` (Windows lets a running exe be renamed), `.new.exe` takes its name,
+//! and the daemon quits. A watchdog
 //! run from the `.old` ([`relaunch`], [`watch_update`]) then starts the new daemon and waits for
 //! it to serve the pipe; if it does not within [`READY_LIMIT`], the watchdog kills it, puts the old
 //! exe back, starts it, and records the version so it is only offered from then on. The first
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use oxi_core::config::{ConfigFile, System};
 use oxi_core::ipc::Push;
+use oxi_core::machine::Event;
 use oxi_core::paths::part_path;
 use oxi_core::update::{self, Release, Status, Version};
 
@@ -58,6 +60,75 @@ const PARENT_LIMIT: Duration = Duration::from_secs(30);
 const READY_LIMIT: Duration = Duration::from_secs(30);
 /// How often the watchdog looks for the ready marker and the new daemon's end.
 const READY_POLL: Duration = Duration::from_millis(100);
+/// How long the swap still waits after the last job. The window asks for the next run of a
+/// comparison, or stores the text of a run, only once it has the result: the job count is 0 for
+/// that moment, but the work is not done.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// The jobs a swap would cut short: a file or test run, a model download.
+struct Jobs {
+    running: usize,
+    /// When the last one ended.
+    ended: Option<Instant>,
+    /// Set once a swap waits: the end of the last job wakes the coordinator through it.
+    waker: Option<Sender<Inbox>>,
+}
+
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs::new());
+
+impl Jobs {
+    const fn new() -> Self {
+        Self {
+            running: 0,
+            ended: None,
+            waker: None,
+        }
+    }
+
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        if self.running > 0 {
+            return Some(Duration::MAX);
+        }
+        let left = SETTLE.saturating_sub(now.saturating_duration_since(self.ended?));
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// How long a swap must wait for the background jobs: `None` when it may run now, `MAX` while a
+/// job runs (its end sends the coordinator a message).
+pub fn wait_for_jobs() -> Option<Duration> {
+    lock(&JOBS).wait(Instant::now())
+}
+
+/// Keeps an update from being installed while it lives. The job owns it, so a job that fails or
+/// is dropped unrun releases it too.
+pub struct Hold(&'static Mutex<Jobs>);
+
+impl Hold {
+    #[must_use]
+    pub fn start() -> Self {
+        Self::on(&JOBS)
+    }
+
+    fn on(jobs: &'static Mutex<Jobs>) -> Self {
+        lock(jobs).running += 1;
+        Self(jobs)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut jobs = lock(self.0);
+        jobs.running -= 1;
+        if jobs.running == 0 {
+            jobs.ended = Some(Instant::now());
+            if let Some(waker) = &jobs.waker {
+                // Err: the coordinator is gone, the daemon quits anyway.
+                let _ = waker.send(Inbox::Event(Event::Tick));
+            }
+        }
+    }
+}
 
 /// What the update thread hears, through the io worker.
 pub enum UpdateCmd {
@@ -140,6 +211,7 @@ pub fn spawn(
         current,
         may_install: !cfg!(debug_assertions) || fake.is_some(),
         updated,
+        last_system: NOT_READ,
     };
     if let Some(v) = &fake {
         tracing::info!(fake = %v, "update check takes a fake running version");
@@ -168,7 +240,7 @@ pub fn spawn(
             // Not at the start: the watchdog of the update that started this daemon runs the
             // `.old` until the daemon is ready.
             if std::mem::take(&mut leftovers) {
-                remove_leftovers();
+                remove_leftovers(&checker.exe);
             }
             if !online {
                 continue;
@@ -180,6 +252,8 @@ pub fn spawn(
                     Arc::clone(&host),
                     inbox.clone(),
                 );
+                // Before the swap is handed over: a job that ends after it must wake it.
+                lock(&JOBS).waker = Some(inbox.clone());
                 if inbox.send(Inbox::UpdateReady(Box::new(apply))).is_err() {
                     return;
                 }
@@ -208,16 +282,32 @@ struct Updater {
     may_install: bool,
     /// This start finished an update: "Up to date" reads "Updated to" until the next one.
     updated: bool,
+    /// `[system]` of the last `config.toml` that could be read.
+    last_system: System,
 }
 
+/// `[system]` before any `config.toml` was read: a broken file may have both switches off, so
+/// nothing is checked or installed on a guess.
+const NOT_READ: System = System {
+    autostart: true,
+    update_check: false,
+    auto_update: false,
+};
+
 impl Updater {
-    /// `[system]` of `config.toml` as it is now; the defaults when it cannot be read.
-    fn system(&self) -> System {
-        fs::read_to_string(&self.config)
-            .ok()
-            .and_then(|text| ConfigFile::parse(&text).ok())
-            .map(|file| file.config.system)
-            .unwrap_or_default()
+    /// `[system]` of `config.toml` as it is now: the defaults without a file, the last good one
+    /// when the file cannot be read or parsed.
+    fn system(&mut self) -> System {
+        let parsed = match fs::read_to_string(&self.config) {
+            Ok(text) => ConfigFile::parse(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return System::default(),
+            Err(e) => Err(e.to_string()),
+        };
+        match parsed {
+            Ok(file) => self.last_system = file.config.system,
+            Err(e) => tracing::warn!("update settings not read, keeping the last ones: {e}"),
+        }
+        self.last_system.clone()
     }
 
     /// One check; `Some` when a newer exe is staged and waits for the swap.
@@ -294,7 +384,7 @@ impl Updater {
         });
     }
 
-    /// Downloads and checks the release's exe as `<exe>.new`.
+    /// Downloads and checks the release's exe as `<stem>.new.exe`.
     fn stage(&self, release: &Release) -> anyhow::Result<PathBuf> {
         let name = update::exe_name(&release.version);
         let exe = release.exe.as_ref().context("the release has no exe")?;
@@ -327,11 +417,10 @@ impl Updater {
     }
 }
 
-/// `<exe>.new`: the downloaded exe until the swap.
+/// `<stem>.new.exe`: the downloaded exe until the swap. It must end in `.exe`: `Command` appends
+/// that to any other name, so [`probe`] would run a different file than the checked one.
 fn staged(exe: &Path) -> PathBuf {
-    let mut name = exe.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
-    exe.with_file_name(name)
+    beside(exe, ".new.exe")
 }
 
 /// `<stem>.old.exe`: the replaced exe, deleted by the next daemon's first check.
@@ -423,7 +512,7 @@ struct Relaunch {
 
 static RELAUNCH: Mutex<Option<Relaunch>> = Mutex::new(None);
 
-/// The swap, run by the coordinator once no dictation runs: on success it closes the settings
+/// The swap, run by the coordinator once no dictation and no [`Hold`] is left: on success it closes the settings
 /// window and quits the daemon; [`relaunch`] starts the new exe after the quit.
 fn apply(
     staged: Staged,
@@ -476,7 +565,7 @@ pub fn relaunch() {
         Err(e) => tracing::error!("update watchdog not started, putting the old exe back: {e}"),
     }
     match unswap(&r.exe, &r.new, &r.old) {
-        // shortcut: the old exe says "Updated" too, rare (its own exe did not start); add an
+        // Known limit: the old exe says "Updated" too, rare (its own exe did not start); add an
         // argument if it is ever seen.
         // Forgotten, not dropped: its stdin must stay open until this process ends, or it takes
         // the pipe while this daemon still holds it and exits as already running.
@@ -603,12 +692,20 @@ pub fn wait_for_parent() {
 
 /// Before the first check: the `.old` of the last update, a `.new` never swapped in (downloaded
 /// again by the check) and a ready marker no watchdog took are deleted.
-fn remove_leftovers() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let new = staged(&exe);
-    for path in [retired(&exe), part_path(&new), new, ready_marker(&exe)] {
+fn remove_leftovers(exe: &Path) {
+    let new = staged(exe);
+    // Builds up to 2026-12 staged as `<exe>.new`; their rollback leaves that file here.
+    let mut former = exe.as_os_str().to_os_string();
+    former.push(".new");
+    let former = PathBuf::from(former);
+    for path in [
+        retired(exe),
+        part_path(&new),
+        new,
+        part_path(&former),
+        former,
+        ready_marker(exe),
+    ] {
         match fs::remove_file(&path) {
             Ok(()) => tracing::info!(file = ?path.file_name(), "update leftover removed"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -631,7 +728,7 @@ mod tests {
         let exe = Path::new(r"C:\apps\OxiYapper\OxiYapper.exe");
         assert_eq!(
             staged(exe),
-            Path::new(r"C:\apps\OxiYapper\OxiYapper.exe.new")
+            Path::new(r"C:\apps\OxiYapper\OxiYapper.new.exe")
         );
         assert_eq!(
             retired(exe),
@@ -650,6 +747,52 @@ mod tests {
             failed_marker(exe),
             Path::new(r"C:\apps\OxiYapper\OxiYapper.update-failed")
         );
+    }
+
+    #[test]
+    fn leftovers_of_this_and_of_earlier_builds_go_and_the_rest_stays() {
+        let (d, exe, new, old) = folder("leftovers");
+        let gone = [
+            old,
+            part_path(&new),
+            new,
+            d.join("OxiYapper.exe.new"),
+            d.join("OxiYapper.exe.new.part"),
+            ready_marker(&exe),
+        ];
+        for path in &gone {
+            fs::write(path, b"x").unwrap();
+        }
+        fs::write(failed_marker(&exe), "0.2.0").unwrap();
+        remove_leftovers(&exe);
+        for path in &gone {
+            assert!(!path.exists(), "{path:?}");
+        }
+        assert!(exe.exists() && failed_marker(&exe).exists());
+        assert!(d.join("vcruntime140.dll").exists());
+    }
+
+    #[test]
+    fn a_swap_waits_for_every_job_and_the_last_end_wakes_it() {
+        static ON: Mutex<Jobs> = Mutex::new(Jobs::new());
+        let wait = |later| lock(&ON).wait(Instant::now() + later);
+        assert_eq!(wait(Duration::ZERO), None, "nothing ran");
+        let (tx, woken) = mpsc::channel();
+        lock(&ON).waker = Some(tx);
+        let (one, two) = (Hold::on(&ON), Hold::on(&ON));
+        drop(one);
+        assert_eq!(wait(SETTLE), Some(Duration::MAX));
+        assert!(woken.try_recv().is_err(), "one job still runs");
+        // A job that panics releases it too.
+        let died = thread::spawn(move || {
+            let _hold = two;
+            panic!("the job of this test dies");
+        });
+        assert!(died.join().is_err());
+        assert!(matches!(woken.try_recv(), Ok(Inbox::Event(Event::Tick))));
+        // The next run of a comparison comes only after the result of this one.
+        assert!(wait(Duration::ZERO).is_some_and(|left| left <= SETTLE));
+        assert_eq!(wait(SETTLE), None);
     }
 
     /// A stand-in for the new daemon: `cmd /C <script>`, its stdin held open by the test.
@@ -829,6 +972,7 @@ mod tests {
             current: Version::parse(current),
             may_install: true,
             updated: false,
+            last_system: NOT_READ,
         };
         Rig {
             updater,
@@ -1003,6 +1147,36 @@ mod tests {
         assert_eq!(statuses(&r.pushes), [Status::Off]);
         // "Check now" still checks.
         assert!(r.updater.check(true).is_some());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_never_turns_updates_back_on() {
+        let mut r = rig(
+            "badconfig",
+            "0.1.0-pre.12",
+            releases("0.1.0-pre.13"),
+            sums("0.1.0-pre.13"),
+            good_file(),
+        );
+        let config = r.dir.join("config.toml");
+        let switches = |u: &mut Updater| {
+            let s = u.system();
+            (s.update_check, s.auto_update)
+        };
+        assert_eq!(switches(&mut r.updater), (true, true), "no file: defaults");
+        // Broken before any good read: both off.
+        fs::write(&config, "[system\n").unwrap();
+        assert!(r.updater.check(false).is_none());
+        assert_eq!(statuses(&r.pushes), [Status::Off]);
+        // Broken after a good read: what the user chose, on or off.
+        fs::write(&config, "[system]\nauto_update = false\n").unwrap();
+        assert_eq!(switches(&mut r.updater), (true, false));
+        fs::write(&config, "[system\n").unwrap();
+        assert_eq!(switches(&mut r.updater), (true, false));
+        // Not readable at all (a folder in its place) is no missing file.
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert_eq!(switches(&mut r.updater), (true, false));
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub fn today() -> Date {
 }
 
 /// Today in UTC.
-/// shortcut: UTC, not local time; switch to the OS local date when the macOS/Linux daemon lands.
+/// Known limit: UTC, not local time; switch to the OS local date when the macOS/Linux daemon lands.
 #[cfg(not(windows))]
 pub fn today() -> Date {
     let secs = std::time::SystemTime::now()

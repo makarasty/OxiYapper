@@ -1,6 +1,13 @@
 //! The settings IPC client against a fake daemon (an `oxi_platform::ipc::Server` on a test
 //! pipe). The fake reads every request like the real daemon: an unread connection stalls closes.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};

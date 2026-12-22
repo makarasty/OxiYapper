@@ -727,7 +727,11 @@ fn split_display_icon(value: &str) -> (String, i32) {
         Some(quoted) => quoted
             .split_once('"')
             .map_or((quoted, ""), |(f, rest)| (f, rest)),
-        None => value.rsplit_once(',').unwrap_or((value, "")),
+        // The path itself may hold a comma (`C:\Program Files\Foo, Inc\foo.exe`).
+        None => value
+            .rsplit_once(',')
+            .filter(|(_, tail)| tail.trim().parse::<i32>().is_ok())
+            .unwrap_or((value, "")),
     };
     let index = number.trim_start_matches(',').trim().parse().unwrap_or(0);
     (file.trim().to_owned(), index)
@@ -975,7 +979,7 @@ const LINK_CLSID: [u8; 16] = [
 /// Target and arguments of a shell link ([MS-SHLLINK]). The target is the local path from the
 /// link info, else the environment-variable block's (`%ProgramFiles%\...`, unexpanded), else the
 /// relative path. `None` when the bytes are not a shell link or name no target.
-// shortcut: a link with only an item-id list (some MSI "advertised" shortcuts) gives no target and
+// Known limit: a link with only an item-id list (some MSI "advertised" shortcuts) gives no target and
 // is skipped; resolve it with IShellLink once someone misses such an app.
 pub fn parse(bytes: &[u8]) -> Option<Link> {
     if u32_at(bytes, 0)? != 0x4C || bytes.get(4..20)? != LINK_CLSID {
@@ -1095,7 +1099,7 @@ fn wide_z(bytes: &[u8], at: usize) -> Option<String> {
 }
 
 /// A NUL-terminated string in the system code page at `at`.
-// shortcut: decoded as UTF-8, so a non-ASCII name comes out with U+FFFD; only the exe's file name
+// Known limit: decoded as UTF-8, so a non-ASCII name comes out with U+FFFD; only the exe's file name
 // is used and a shortcut written by Windows has the Unicode path too, which wins.
 fn ansi_z(bytes: &[u8], at: usize) -> Option<String> {
     let rest = bytes.get(at..)?;
@@ -1275,7 +1279,7 @@ fn bitmap_rgba(hbm: windows_sys::Win32::Graphics::Gdi::HBITMAP) -> Option<Icon> 
 }
 
 /// BGRA rows as RGBA. An icon from before alpha (every alpha 0) is opaque.
-// shortcut: such an icon's AND mask is ignored, so its transparent corners draw black; read the
+// Known limit: such an icon's AND mask is ignored, so its transparent corners draw black; read the
 // mask too if an old app shows a black box.
 fn rgba_of(mut bgra: Vec<u8>) -> Vec<u8> {
     let opaque = bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
@@ -1842,6 +1846,9 @@ mod tests {
         );
         assert_eq!(split(r#""C:\a b\a.exe""#), (r"C:\a b\a.exe".to_owned(), 0));
         assert_eq!(split(r"C:\a.exe"), (r"C:\a.exe".to_owned(), 0));
+        let comma = r"C:\Program Files\Foo, Inc\foo.exe";
+        assert_eq!(split(comma), (comma.to_owned(), 0));
+        assert_eq!(split(&format!("{comma},-2")), (comma.to_owned(), -2));
     }
 
     #[test]

@@ -58,7 +58,28 @@ fn run_daemon(_: Launch) {
     );
 }
 
+/// Limits every later DLL load by name to System32, so that a DLL dropped beside the exe (it runs
+/// from Downloads), in the current directory or on PATH is never picked up. The DLLs `build.rs`
+/// delay-loads depend on this running first. A CUDA build, only ever built from source, keeps the
+/// default search: the CUDA runtime is found through PATH.
+#[cfg(all(windows, not(feature = "cuda")))]
+fn load_dlls_from_system32() {
+    const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x400;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    // SAFETY: a plain Win32 call with no pointers. It fails only for invalid flags.
+    let set = unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)
+    };
+    debug_assert_ne!(set, 0);
+}
+
 fn main() {
+    #[cfg(all(windows, not(feature = "cuda")))]
+    load_dlls_from_system32();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // "Transcribe a file" decodes in a child of the daemon: a damaged file ends only the child.
     if let [arg, path] = args.as_slice()

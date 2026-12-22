@@ -189,7 +189,7 @@ export component SubTabs {
 // drop them), it leaves the Tab order, and it asks for no room, so the tallest hidden tab cannot
 // bring back the page scroll. Children stretch; nest a `VerticalLayout { alignment: start; }` for
 // cards that keep their height.
-// shortcut: focus inside a pane stays there if the owner switches `shown` from code (a click or the
+// Known limit: focus inside a pane stays there if the owner switches `shown` from code (a click or the
 // bar's keys move it to the bar first), give the pane a focus target when a page does that.
 export component SubTabPane {
     in property <bool> shown;

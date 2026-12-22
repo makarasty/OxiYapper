@@ -1,6 +1,13 @@
 //! System page, Recordings folder row: the path field, Browse and the labelled Open button. The
 //! rest of the System tests share `page_overlay_system.rs`.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;

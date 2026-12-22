@@ -1195,7 +1195,7 @@ impl PageState {
     }
 
     /// Removes every `.part` of the models folder; off while a download may write one.
-    /// shortcut: "downloading" is what this page has heard. The daemon replays every active
+    /// Known limit: "downloading" is what this page has heard. The daemon replays every active
     /// download when the link comes Online (even one with no bytes yet), so a reopen is exposed
     /// only until that replay; ask the daemon if that gap ever matters.
     fn delete_partials(&self) {
@@ -1815,7 +1815,7 @@ fn tile_state(r: &ModelRow, in_use: bool) -> (String, i32, String) {
 
 /// Where a file dialog for `path` starts: its folder, else the nearest folder above it that is
 /// there, else the models folder (or the nearest one above it). `None` only when none exists.
-/// shortcut: `is_dir` runs on the UI thread and an offline network path can stall it; the dialog
+/// Known limit: `is_dir` runs on the UI thread and an offline network path can stall it; the dialog
 /// that follows is modal anyway. Move it to the path worker if that ever shows.
 #[cfg(any(windows, test))] // only the Windows file dialog uses it
 fn start_dir(path: &str, models: &Path) -> Option<std::path::PathBuf> {

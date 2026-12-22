@@ -1,6 +1,13 @@
 //! Test page under the testing backend, on a temporary config directory, a fake daemon link, a
 //! fake microphone and a silent speaker.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::any::Any;

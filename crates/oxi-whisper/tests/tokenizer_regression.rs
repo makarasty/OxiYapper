@@ -2,6 +2,13 @@
 //! on the real multilingual vocab, and the embedded vocab and budget must match the
 //! model. Needs `OXI_TINY_MODEL` (ggml-tiny.bin); skips without it.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::path::PathBuf;
 
 use oxi_core::constants::VOCAB_FILE;

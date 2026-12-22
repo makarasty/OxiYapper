@@ -226,7 +226,7 @@ fn history_target(cfg: &History, dir: &Path, data_dir: &Path) -> Target {
     Some((found.to_owned(), note))
 }
 
-/// shortcut: the shell call stays on the UI thread (it wants COM, which this thread has) and a
+/// Known limit: the shell call stays on the UI thread (it wants COM, which this thread has) and a
 /// host dropping right after the check could still stall it; move it once `open` sets up COM.
 fn open_target(w: &slint::Weak<AppWindow>, target: Target) {
     let opened = target

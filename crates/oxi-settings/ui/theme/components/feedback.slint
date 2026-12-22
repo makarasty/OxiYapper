@@ -278,7 +278,7 @@ export component ToastHost {
         HorizontalLayout {
             alignment: center;
             // Fades in and reads at body size, so it is not taken for a stray hover tip.
-            // shortcut: it leaves in one frame (the `if` drops it), fade it out if owners miss it.
+            // Known limit: it leaves in one frame (the `if` drops it), fade it out if owners miss it.
             TipBubble {
                 text: Toast.text;
                 font-size: Theme.body-size;

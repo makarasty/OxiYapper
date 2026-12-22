@@ -41,7 +41,7 @@ use crate::{AppWindow, Ctx, Page, report};
 /// Bars kept for the meter: enough to fill the widest control column (`Theme.control-column-max`,
 /// 360 px, at the 5 px pitch of the `Meter`); a narrower track shows the newest ones that fit.
 const BARS: usize = 72;
-// shortcut: CpalCapture keeps the processed audio until it stops, so the meter reopens it this
+// Known limit: CpalCapture keeps the processed audio until it stops, so the meter reopens it this
 // often to bound memory (~4 MB); upgrade when capture gets a meter-only mode.
 const REOPEN: Millis = Millis(60_000);
 /// A device change reopens the stream once it has held this long: each reopen blocks the UI

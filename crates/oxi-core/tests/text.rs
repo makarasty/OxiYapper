@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::text::{
     DecodeError, HallucinationFilter, Outcome, ReplaceRules, decode_text_file, process,
 };

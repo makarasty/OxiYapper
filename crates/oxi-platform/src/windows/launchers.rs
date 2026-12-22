@@ -306,7 +306,7 @@ pub fn epic_item(json: &str) -> Option<EpicItem> {
 
 /// The string value of the first `"key"` in `json`, escapes undone. Epic's manifests are flat
 /// enough that no parser is needed; `\uXXXX` comes out as it is.
-// shortcut: a key repeated in a nested object is read from its first place, enough for the keys
+// Known limit: a key repeated in a nested object is read from its first place, enough for the keys
 // above; use a JSON parser if one more is ever needed.
 fn json_string(json: &str, key: &str) -> Option<String> {
     let at = json.find(&format!("\"{key}\""))? + key.len() + 2;

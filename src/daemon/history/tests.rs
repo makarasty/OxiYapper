@@ -1515,3 +1515,121 @@ fn a_transcribed_file_is_saved_as_a_done_record_delivered_nowhere() {
     assert_eq!(rec.text, "from a file");
     assert_eq!(rec.meta.delivered, Some(history::Delivered::Unknown));
 }
+
+/// An entry whose text is "new" and whose other version is "old".
+fn two_versions(dir: &Path) -> (HistoryId, PathBuf) {
+    seeded(dir, &[("2026-11-08/090000-000", "old", 1000)]);
+    let id = hid("2026-11-08/090000-000");
+    edit_text(dir, &id, "new", true).unwrap();
+    let base = dir.join(&id);
+    (id, base)
+}
+
+#[test]
+fn a_version_write_that_fails_at_the_meta_or_the_text_loses_no_text() {
+    let dir = owned_temp("version-fails");
+    let (id, base) = two_versions(&dir);
+    let texts = || {
+        let (text, meta) = read_version(&base);
+        (text, meta.unwrap().previous.unwrap().text)
+    };
+    let kept = ("new".to_owned(), "old".to_owned());
+
+    // A folder in the place of the temporary file fails that write, as a full disk would.
+    let json_tmp = base.with_extension("json.tmp");
+    fs::create_dir(&json_tmp).unwrap();
+    assert!(edit_text(&dir, &id, "newer", true).is_err());
+    assert!(restore(&dir, &id, false).is_err());
+    assert_eq!(texts(), kept);
+    fs::remove_dir(&json_tmp).unwrap();
+
+    // The last step fails: the text file cannot be replaced, the meta already was.
+    let target = base.with_extension(TXT);
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    let meta = meta_of(&base);
+    let (swapped, text) = meta.swapped("new").unwrap();
+    assert!(write_version(&base, &text, &swapped).is_err());
+    assert_eq!(meta_of(&base), meta, "the old meta is back");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restore_cut_by_a_crash_is_finished_at_the_next_pass() {
+    let dir = owned_temp("version-cut");
+    let (_, base) = two_versions(&dir);
+    let tmp = base.with_extension("txt.tmp");
+    let clean = || recover(&dir, &mut Pass::default(), &ctx);
+
+    // Cut before the meta: the half-written text goes, the entry is as it was.
+    fs::write(&tmp, "ol").unwrap();
+    clean();
+    assert_eq!(read_version(&base).0, "new");
+
+    // Cut after the meta: "old" is in the temporary file only.
+    let (swapped, text) = meta_of(&base).swapped("new").unwrap();
+    fs::write(&tmp, text).unwrap();
+    write_meta(&base, &swapped).unwrap();
+    clean();
+    let (text, meta) = read_version(&base);
+    assert_eq!(text, "old");
+    assert_eq!(meta.unwrap().previous.unwrap().text, "new");
+    assert!(!tmp.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_waits_for_a_transcribed_file_that_is_being_saved() {
+    let dir = owned_temp("file-save-race");
+    let part = dir.join("2026-11-08/090000-000.wav.part");
+    killed_part(&part, 16_000, 16_000, 16_000);
+    // What `save_transcribed` holds while its `.wav.part` grows.
+    let saving = writes();
+    let (tx, rx) = channel();
+    thread::scope(|s| {
+        s.spawn(|| {
+            recover(&dir, &mut Pass::default(), &ctx);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(part.exists(), "left alone while it is written");
+        drop(saving);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    assert!(!part.exists());
+
+    // The real save beside a worker that keeps looking for leftovers.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut pass = Pass::default();
+                recover(&dir, &mut pass, &ctx);
+                assert!(pass.recovered.is_empty() && pass.failed.is_none());
+            }
+        });
+        let saved: Vec<_> = (0..10)
+            .map(|ms| {
+                let now = (clock().0, clock().1 + ms);
+                save_transcribed(&dir, &vec![0.25; 16_000], "from a file", &ctx(), now).is_ok()
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(saved, [true; 10]);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_config_that_cannot_be_read_is_an_error_and_a_missing_one_the_defaults() {
+    let dir = temp("config-now");
+    let path = dir.join("config.toml");
+    assert_eq!(config_now(&path).unwrap(), Config::default());
+    fs::write(&path, "[history]\nenabled = false\n[hotkey\n").unwrap();
+    assert!(config_now(&path).is_err(), "does not parse");
+    fs::write(&path, b"\xff\xfe").unwrap();
+    assert!(config_now(&path).is_err(), "not UTF-8");
+    fs::write(&path, "[history]\nmax_days = 7\n").unwrap();
+    assert_eq!(config_now(&path).unwrap().history.max_days, 7);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,10 +1,18 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use oxi_core::config::OverlayPosition;
 use oxi_core::device::{Device, DeviceChoice};
-use oxi_core::history::HistoryId;
+use oxi_core::history::{HistoryId, Word};
 use oxi_core::hotkey::Key;
 use oxi_core::ipc::{
     DecodeError, Decoder, DownloadResult, HistoryItem, MAX_LINE, PROTO, Push, Request, Spoken,
-    TestFailure, TestOutcome, WatchedFile, encode, pipe_name, socket_file,
+    TestFailure, TestOutcome, WatchedFile, Words, WordsFailure, WordsResult, encode, encode_push,
+    pipe_name, socket_file,
 };
 use oxi_core::machine::Phase;
 use oxi_core::stats::{Date, Summary};
@@ -274,6 +282,48 @@ fn line_of_max_len_passes_one_byte_more_is_refused() {
         Some(Err(DecodeError::TooLong))
     ));
     assert!(d.decode::<Request>().is_none());
+}
+
+#[test]
+fn timed_words_that_do_not_fit_one_line_answer_unavailable() {
+    let push = |count: u32| Push::HistoryWords {
+        run: 7,
+        id: HistoryId::parse("2026-12-01/101112-013").unwrap(),
+        result: WordsResult::Ready {
+            words: Words(
+                (0..count)
+                    .map(|i| Word {
+                        w: " привет".into(),
+                        p: 0.987_654,
+                        t0: Some(i * 360),
+                        t1: Some(i * 360 + 300),
+                    })
+                    .collect(),
+            ),
+            timed: true,
+        },
+    };
+    let received = |push: &Push| {
+        let mut d = Decoder::new();
+        d.push(encode_push(push).as_bytes());
+        d.decode::<Push>().unwrap().unwrap()
+    };
+    let normal = push(500);
+    assert_eq!(received(&normal), normal);
+
+    // About two hours of speech.
+    let long = push(20_000);
+    assert!(encode(&long).len() > MAX_LINE + 1);
+    assert_eq!(
+        received(&long),
+        Push::HistoryWords {
+            run: 7,
+            id: HistoryId::parse("2026-12-01/101112-013").unwrap(),
+            result: WordsResult::Unavailable {
+                why: WordsFailure::Failed,
+            },
+        }
+    );
 }
 
 #[test]

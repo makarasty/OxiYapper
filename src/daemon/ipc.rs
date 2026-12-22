@@ -37,6 +37,7 @@ use oxi_platform::ipc::{Conn, Error, Server, default_name, forward_open_settings
 use super::cmd::{Inbox, IoCmd, IpcAsk, StatusReport, TestJob};
 use super::history::{self, Context as HistoryContext};
 use super::lock;
+use super::update::Hold;
 use super::whisper::NO_BACKEND;
 
 /// Concurrent connections; more are closed unanswered.
@@ -190,10 +191,16 @@ pub fn announce_status(report: &StatusReport) {
 
 /// Queue to the settings connection, shared by every thread that pushes. Cheap to clone.
 ///
-/// shortcut: the record a word-times run is for ([`Pushes::with_words_for`]) and the switch that
+/// Known limit: the record a word-times run is for ([`Pushes::with_words_for`]) and the switch that
 /// stops that run ride here, not on `TestJob`. Upgrade: move them to `TestJob` beside `origin`.
 #[derive(Clone, Default)]
-pub struct Pushes(Arc<Mutex<Slot>>, Option<(HistoryId, Arc<AtomicBool>)>);
+pub struct Pushes(
+    Arc<Mutex<Slot>>,
+    Option<(HistoryId, Arc<AtomicBool>)>,
+    /// Keeps an update waiting while the run replying here is alive ([`Pushes::holding_update`]).
+    #[allow(dead_code, reason = "held for its Drop only")]
+    Option<Arc<Hold>>,
+);
 
 /// Where the audio of a recognition test came from.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -236,7 +243,13 @@ impl Pushes {
     #[must_use]
     pub fn with_words_for(&self, id: &HistoryId) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        Self(Arc::clone(&self.0), Some((id.clone(), stop)))
+        Self(Arc::clone(&self.0), Some((id.clone(), stop)), None)
+    }
+
+    /// This queue for a run whose result the user waits for: no update is installed until the
+    /// worker, or whoever drops the job, is done with it.
+    fn holding_update(&self) -> Self {
+        Self(Arc::clone(&self.0), None, Some(Arc::new(Hold::start())))
     }
 
     /// The recording a word-times run replying here is for.
@@ -866,9 +879,12 @@ impl Ctx {
             self.pushes.clone(),
         );
         let thread_stop = Arc::clone(&stop);
+        let hold = Hold::start();
         let spawned = thread::Builder::new()
             .name("file-run".into())
             .spawn(move || {
+                // Moved in, so it lives until the result is queued, or goes with a failed spawn.
+                let _hold = hold;
                 let push = |p: Push| pushes.send(p);
                 let chunk =
                     |set: &SettingsSet,
@@ -922,7 +938,7 @@ impl Ctx {
             language,
             samples,
             origin,
-            reply: self.pushes.clone(),
+            reply: self.pushes.holding_update(),
         };
         self.inbox.send(Inbox::Ipc(IpcAsk::Test(job))).is_ok()
     }
@@ -1500,11 +1516,7 @@ impl SystemHost {
     /// The folder history goes to, by the `[history] folder` of `config.toml` as it is now.
     fn history_dir(&self) -> io::Result<std::path::PathBuf> {
         let layout = self.layout.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let cfg = std::fs::read_to_string(layout.config_file())
-            .ok()
-            .and_then(|text| oxi_core::config::ConfigFile::parse(&text).ok())
-            .map(|file| file.config)
-            .unwrap_or_default();
+        let cfg = history::config_now(&layout.config_file())?;
         Ok(oxi_core::history::folder(
             &cfg.history,
             &layout.history_dir(),
@@ -1607,11 +1619,7 @@ impl Host for SystemHost {
 
     fn file_set(&self) -> Option<SettingsSet> {
         let layout = self.layout.as_ref()?;
-        let cfg = std::fs::read_to_string(layout.config_file())
-            .ok()
-            .and_then(|text| oxi_core::config::ConfigFile::parse(&text).ok())
-            .map(|file| file.config)
-            .unwrap_or_default();
+        let cfg = history::config_now(&layout.config_file()).ok()?;
         cfg.history.enabled.then_some(SettingsSet {
             normalize: cfg.audio.normalize,
             denoise: cfg.audio.denoise,

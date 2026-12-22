@@ -181,7 +181,7 @@ component AccentPicker inherits Rectangle {
         invalid: SystemState.accent-error != "";
         invalid-tip: SystemState.accent-error;
         // Only Enter applies: text left behind is neither applied nor saved, so it does not stay.
-        // shortcut: Alt+Tab away also puts it back (a 7-character seed; the folder field keeps its text),
+        // Known limit: Alt+Tab away also puts it back (a 7-character seed; the folder field keeps its text),
         // keep it unless owners miss the typed text.
         changed has-focus => {
             if (!self.has-focus) {

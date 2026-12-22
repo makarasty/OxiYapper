@@ -1,5 +1,12 @@
 //! Home page: the numbers from the daemon or the file, the empty state and the reflow.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 mod common;
 
 use std::fs;

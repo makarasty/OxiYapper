@@ -3,6 +3,13 @@
 //! Safety for the desktop it shares: a test hook installed after every other low-level hook
 //! sees our tagged events first and swallows them, and each injection happens only while a
 //! window this test created is the foreground window. The previous foreground comes back on drop.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
 #![cfg(windows)]
 
 use std::ptr::null_mut;

@@ -11,22 +11,44 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use oxi_core::audio::{SAMPLE_RATE, resample};
-use oxi_core::config::{ConfigFile, History};
+use oxi_core::config::{Config, ConfigFile, History};
 use oxi_core::history::{self, EXTENSIONS, Entry, HistoryId, JSON, Meta, Status, TXT, WAV};
 use oxi_core::ipc::{HeldText, HistoryItem, Push, Spoken};
 use oxi_core::machine::Notice;
 use oxi_core::stats::Date;
 use oxi_core::tuning::SettingsSet;
-use oxi_platform::fs::{local_now, write_atomic};
+use oxi_platform::fs::{local_now, write_atomic, write_via};
 use oxi_platform::wav::{
     WavError, read_wav_mono_f32, set_spool_dir, spool_busy, spool_give_up, spool_give_up_all,
     spool_take, spool_take_orphans, write_wav,
 };
 
 use super::cmd::{HistoryCmd, Inbox};
+
+/// Held while a thread other than the history worker writes an entry, and by [`recover`]: a
+/// `.part` or `.tmp` still being written looks just like one a crash left.
+static WRITES: Mutex<()> = Mutex::new(());
+
+fn writes() -> MutexGuard<'static, ()> {
+    super::lock(&WRITES)
+}
+
+/// The settings of the `config.toml` at `path` as it is now; the defaults while there is none.
+/// One that cannot be read or parsed is an error: the defaults would name another folder and turn
+/// saving on.
+pub fn config_now(path: &Path) -> io::Result<Config> {
+    match super::watch::read_with_retry(path) {
+        Ok(text) => ConfigFile::parse(&text)
+            .map(|file| file.config)
+            .map_err(|_| io::ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e),
+    }
+}
 
 /// What a meta file says about the run that made the text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -455,12 +477,14 @@ fn day_files(day: &Path, pass: &mut Pass) -> Vec<fs::DirEntry> {
     reader.filter_map(|f| pass.check("read a day", f)).collect()
 }
 
-/// What a killed daemon left in the day folders: a `.txt.tmp` or `.json.tmp` is removed; a
+/// What a killed daemon left in the day folders: a `.txt.tmp` or `.json.tmp` is removed
+/// (a text whose meta is already in place is put in place too, see [`write_version`]); a
 /// `.wav.part` (a recording that was still streaming, or one that never got a transcript) becomes
 /// an entry marked interrupted, or failed when it was finished. One this process is still writing
 /// or has not handed to a save is left alone.
 fn recover(dir: &Path, pass: &mut Pass, context: &impl Fn() -> Context) {
     pass.searched = true;
+    let _writes = writes();
     let orphans: HashSet<PathBuf> = spool_take_orphans().into_iter().collect();
     for day in day_dirs(dir, pass) {
         for file in day_files(&day, pass) {
@@ -470,7 +494,13 @@ fn recover(dir: &Path, pass: &mut Pass, context: &impl Fn() -> Context) {
                 continue;
             }
             if path.extension().is_none_or(|e| e != "part") {
-                pass.check("remove a leftover", fs::remove_file(path));
+                let target = path.with_extension("");
+                let done = if is_cut_version(&target) {
+                    fs::rename(&path, &target)
+                } else {
+                    fs::remove_file(&path)
+                };
+                pass.check("settle a leftover", done);
             } else if !spool_busy(&path) {
                 let status = if orphans.contains(&path) {
                     Status::Failed
@@ -485,6 +515,16 @@ fn recover(dir: &Path, pass: &mut Pass, context: &impl Fn() -> Context) {
             }
         }
     }
+}
+
+/// Did a [`write_version`] of the text file `target` stop before its last step? The meta then already
+/// keeps the text still in `target` as the other version.
+fn is_cut_version(target: &Path) -> bool {
+    let (text, meta) = read_version(&target.with_extension(""));
+    target.extension().is_some_and(|e| e == TXT)
+        && meta
+            .and_then(|m| m.previous)
+            .is_some_and(|p| p.text == text)
 }
 
 /// Makes the `.wav.part` at `part` a whole entry: the header is set from the bytes on disk, the
@@ -705,7 +745,7 @@ pub struct SearchCache {
 /// older than `older_than`. The folder is listed each time (no file opened); an entry is read
 /// only when `cache` has no copy of it with the same stamp, so an entry saved, edited or deleted
 /// since is seen at once and the rest is not read again. A day filter skips the other days
-/// without reading them. shortcut: the stamp is the files' size and change time, so a rewrite
+/// without reading them. Known limit: the stamp is the files' size and change time, so a rewrite
 /// to the same size within one tick of the file clock (FAT: 2 s) is missed until the next change.
 pub fn search<'a>(
     dir: &'a Path,
@@ -784,6 +824,7 @@ pub fn save_transcribed(
         delivered: Some(history::Delivered::Unknown),
         levels: None,
     };
+    let _writes = writes();
     save_with(dir, samples, text, &heard, None, now, ctx)
 }
 
@@ -808,10 +849,28 @@ fn read_version(base: &Path) -> (String, Option<Meta>) {
     (text, meta)
 }
 
-/// Writes `text` and `meta` of the entry at `base`, the text first.
+/// Replaces the text and meta of the entry at `base`. Each may hold the only copy of a text the
+/// other is about to keep, so the new text waits complete in `.txt.tmp` while the meta is written
+/// and takes its place last. A failure puts the old meta back; after a crash [`recover`] finishes.
 fn write_version(base: &Path, text: &str, meta: &Meta) -> io::Result<()> {
-    write_atomic(&base.with_extension(TXT), text.as_bytes())?;
-    write_meta(base, meta)
+    let _writes = writes();
+    let (target, json) = (base.with_extension(TXT), base.with_extension(JSON));
+    let before = match fs::read(&json) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write_via(&base.with_extension("txt.tmp"), &target, |file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        write_meta(base, meta)
+    })
+    .inspect_err(|_| {
+        let _ = match &before {
+            Some(bytes) => write_atomic(&json, bytes),
+            None => fs::remove_file(&json),
+        };
+    })
 }
 
 /// A transcript of recording `id` made again: the text replaces the old one, the meta says it is
@@ -943,6 +1002,7 @@ pub fn store_timed_words(
     timings: history::Timings,
 ) -> io::Result<()> {
     let base = entry_base(dir, id)?;
+    let _writes = writes();
     let (_, meta) = read_version(&base);
     let meta = meta.ok_or(io::ErrorKind::NotFound)?;
     write_meta(

@@ -470,7 +470,7 @@ const DIFF_CELLS: usize = 4_000_000;
 /// `Removed` give `old` (up to the white space between words). A removed run comes before the
 /// added run that replaces it.
 ///
-/// shortcut: two long texts that differ in the middle by more than `DIFF_CELLS` word pairs show
+/// Known limit: two long texts that differ in the middle by more than `DIFF_CELLS` word pairs show
 /// the middle as one removed and one added run; use a linear-space diff if that ever shows.
 #[must_use]
 pub fn word_diff(old: &str, new: &str) -> Vec<DiffPart> {
@@ -581,7 +581,7 @@ fn plain(word: &str) -> String {
 /// the gap between its neighbours' times, shared by letter count. `None` for every word when
 /// `timed` has no times at all.
 ///
-/// shortcut: two lists whose table would pass `DIFF_CELLS` pair by position (index scaled to the
+/// Known limit: two lists whose table would pass `DIFF_CELLS` pair by position (index scaled to the
 /// other list) instead of by words; use a linear-space alignment if that ever shows.
 #[must_use]
 pub fn align(shown: &[&str], timed: &[Word]) -> Vec<Option<(Millis, Millis)>> {

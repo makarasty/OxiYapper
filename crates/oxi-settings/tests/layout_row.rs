@@ -4,6 +4,13 @@
 //! The probe is built by `slint!`, without the debug info `ElementHandle` needs, so it reports
 //! its geometry through properties, and the "i" through the hover tooltip it opens.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers fail by panicking"
+)]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -416,8 +423,9 @@ fn drawn(width: u32, height: u32) -> (PairProbe, Vec<[u8; 3]>) {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)] // whole positive pixels
+    clippy::cast_precision_loss,
+    reason = "whole positive pixels"
+)]
 fn ink_mid(pixels: &[[u8; 3]], width: u32, area: &ModelRc<f32>) -> f32 {
     let at = |i| area.row_data(i).unwrap().round() as usize;
     let (x0, x1, y0, y1) = (at(0), at(1), at(2) + 3, at(3) - 3);
