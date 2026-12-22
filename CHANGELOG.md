@@ -25,7 +25,7 @@ All notable changes to OxiYapper are listed here. The format follows [Keep a Cha
 
 ### Fixed
 
-- A typo in `config.toml` no longer deletes old recordings, puts dictations into Win+V or turns update checks back on: until the file reads again, no limit prunes the history and the updater keeps its last settings.
+- A typo in `config.toml` no longer deletes old recordings, puts dictations into Win+V or turns update checks back on: until the file reads again, no limit prunes the history and the updater keeps its last settings. If the typo is there when the app starts, new dictations are not saved either, because the file may have turned saving off.
 - Editing, restoring or transcribing a recording again cannot lose the earlier text when the disk is full or the PC goes down in the middle.
 - An update waits for a running file transcription, Test comparison or model download instead of cutting it off.
 - Type mode stops when you switch to another window, so the rest of a long dictation does not land there; a paste follows the window that is in front at the moment of the paste.

@@ -357,10 +357,12 @@ fn load_config(path: &Path) -> (Config, Vec<String>, Option<ConfigError>, bool) 
     }
 }
 
-/// The defaults for a `config.toml` that exists but could not be read: it may have turned the
-/// history limits and the clipboard history off, so nothing is deleted or left there on a guess.
+/// The defaults for a `config.toml` that exists but could not be read: it may have turned saving,
+/// the history limits or the clipboard history off, so nothing is saved, deleted or left there on
+/// a guess (saving: owner, 2026-12-22; the cost is that dictations made meanwhile are not kept).
 fn unread_config() -> Config {
     let mut config = Config::default();
+    config.history.enabled = false;
     config.history.max_days = 0;
     config.history.max_bytes = 0;
     config.paste.keep_in_clipboard_history = false;
@@ -638,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_config_starts_on_the_defaults_and_a_bad_one_deletes_and_leaks_nothing() {
+    fn a_missing_config_starts_on_the_defaults_and_a_bad_one_saves_deletes_and_leaks_nothing() {
         let dir = scratch_dir(&format!("oxi-run-{}", std::process::id()));
         let path = dir.join(CONFIG_FILE);
 
@@ -649,6 +651,7 @@ mod tests {
         std::fs::write(&path, "[history]\nmax_days = 0\n[hotkey\n").unwrap();
         let (config, _, error, _) = load_config(&path);
         assert_eq!((config.history.max_days, config.history.max_bytes), (0, 0));
+        assert!(!config.history.enabled);
         assert!(!config.paste.keep_in_clipboard_history);
         assert_eq!(config.hotkey, Config::default().hotkey);
         assert!(
