@@ -38,7 +38,7 @@ Hold a hotkey, speak, let go: your words appear in whatever field has focus. Spe
 - Home page with daily counts: dictations, words, speaking time and speed.
 
 **Settings window**
-- Light and dark theme, accent colours, a search box (Ctrl+F) that finds any setting and highlights it.
+- Light and dark theme, accent colours, and a search box (Ctrl+F) that finds any setting and highlights it (on the History page, Ctrl+F searches your recordings).
 - Starts at sign-in by default; lives in the tray. A setup wizard on first run, and automatic updates.
 
 ## Privacy
@@ -46,7 +46,7 @@ Hold a hotkey, speak, let go: your words appear in whatever field has focus. Spe
 - Your audio and text never leave your computer. Recognition is local.
 - The app goes online for two things only:
   1. Downloading a model you pick (from Hugging Face, pinned to a fixed version and checked by SHA256).
-  2. Checking for a new version once a day (GitHub only). The request carries no personal data, only the user agent `OxiYapper/<version>`. It can be turned off in System > Updates.
+  2. Checking for a new version once a day and downloading it (GitHub only). The requests carry no personal data, only the user agent `OxiYapper/<version>`. Both can be turned off in System > Updates.
 - All network code is in one module with a fixed list of allowed hosts (Hugging Face and GitHub).
 - No telemetry, no accounts, no crash uploads.
 - By default, logs hold timings and errors, never what you said (System > History and files > Log dictated text turns that on for debugging).
@@ -105,7 +105,7 @@ All are downloaded from Hugging Face inside the app. You can also use your own w
 | Whisper small | 0.49 GB | 0.9 GB | 99 | Fastest | A PC without a graphics card; less accurate |
 | Whisper base | 0.15 GB | 0.4 GB | 99 | Fastest | A weak PC; the least accurate |
 
-"Memory to run" is graphics memory on a graphics card, or system memory on the processor. Model > Speed > **Run the model on** picks the device (Auto, processor, or a listed graphics card). Auto looks at how much graphics memory is free right before each load (a game may hold most of it): it loads on the graphics card when the model fits, the compact file when only that fits and is downloaded, and the processor otherwise, and says which in the overlay. When the memory frees up again, the model moves back to the card at its next load.
+"Memory to run" is graphics memory on a graphics card, or system memory on the processor. Model > Speed > **Run the model on** picks the device (Auto, processor, or a listed graphics card). Auto looks at how much graphics memory is free right before each load (a game may hold most of it): it loads on the graphics card when the model fits, the compact file when only that fits and is downloaded, and the processor otherwise. When it takes the compact file or the processor, the Model page and the tray tooltip say why. When the memory frees up again, the model moves back to the card at its next load.
 
 ## Measured
 
@@ -136,14 +136,14 @@ Median of 3 runs of each build, one after the other in the same hour. Reproduce 
 
 What this shows: the Russian model makes the fewest errors when no Whisper model is in the reference; turbo is about 3 times faster and close behind; the compact files lose nothing measurable at about half the graphics memory. large-v3 looks best only against the cloud reference, which contains Groq's copy of large-v3 itself. The recordings are the developer's own and are not published, so the exact figures cannot be rerun by others, but the method can be run on yours: the app's Test page compares models on your own History, and the full bench, scripts and every table are in [docs/research/bench-2026-12-10-quality.md](docs/research/bench-2026-12-10-quality.md).
 
-**Other local dictation apps for Windows.** Facts from their own repositories and pages on 2026-12-10; none of these apps was installed or measured here, and none of them publishes an idle memory figure, so there is no memory comparison.
+**Other local dictation apps for Windows.** Facts from their own repositories and pages on 2026-12-10 (the OpenWhispr idle cell on 2026-12-22); none of these apps was installed or measured here, and none of them publishes an idle memory figure, so there is no memory comparison.
 
 | App | Recognition | Graphics card on Windows | Built with | Model freed when idle |
 |---|---|---|---|---|
 | OxiYapper | local, whisper.cpp | Vulkan (any vendor), Auto by free memory | Rust + Slint | yes, the whole process exits (5 min default) |
 | [Handy](https://github.com/cjpais/Handy) | local, whisper.cpp (transcribe-cpp), Parakeet | Vulkan | Tauri | yes, 5 min default ([settings.rs](https://github.com/cjpais/Handy/blob/main/src-tauri/src/settings.rs)) |
 | [Buzz](https://github.com/chidiwilliams/buzz) | local, whisper.cpp / faster-whisper; or OpenAI API | CUDA, Vulkan | Python + Qt | not stated; a file and live transcriber, no dictation hotkey |
-| [OpenWhispr](https://github.com/OpenWhispr/openwhispr) | local whisper.cpp / Parakeet, or cloud | Vulkan, CUDA | Electron | not stated |
+| [OpenWhispr](https://github.com/OpenWhispr/openwhispr) | local whisper.cpp / Parakeet, or cloud | Vulkan, CUDA | Electron | optional, off by default, 15 min ([whisperServer.js](https://github.com/OpenWhispr/openwhispr/blob/main/src/helpers/whisperServer.js)) |
 | [WhisperWriter](https://github.com/savbell/whisper-writer) | local faster-whisper, or OpenAI API | CUDA only | Python + Qt | no, loaded at start ([main.py](https://github.com/savbell/whisper-writer/blob/main/src/main.py)) |
 
 ## System requirements
@@ -167,7 +167,7 @@ What this shows: the Russian model makes the fewest errors when no Whisper model
 
 **Where are my files?** System > History and files shows the folders and opens them. Logs are in `%LOCALAPPDATA%\OxiYapper\data\logs\`.
 
-**How do I remove it?** Turn off "Start at sign-in" (System > General), quit from the tray, then delete the folder you unzipped (in portable mode that holds everything) and `%APPDATA%\OxiYapper` and `%LOCALAPPDATA%\OxiYapper`.
+**How do I remove it?** Turn off "Start at sign-in" (System > General), quit from the tray, then delete the folder you unzipped (in portable mode that holds everything) and `%APPDATA%\OxiYapper` and `%LOCALAPPDATA%\OxiYapper`. If you chose your own history folder or a folder for daily text files, those files stay there until you delete them.
 
 ## Gallery
 

@@ -28,7 +28,7 @@ No feature = CPU only.
 
 ### Windows
 
-PowerShell, with the MSVC Build Tools, LLVM and the Vulkan SDK installed:
+PowerShell, with the MSVC Build Tools, CMake, LLVM and the Vulkan SDK installed:
 
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
@@ -42,11 +42,11 @@ The exe is then `C:\t\oxi\release\OxiYapper.exe`.
 
 ### macOS
 
-Xcode command line tools, `brew install cmake`, then `cargo build --release --features metal`. Microphone and Accessibility permissions attach to the app that runs the binary: run it from a terminal and the terminal gets the prompt. The daemon is not wired up on macOS yet (ROADMAP M12).
+Xcode command line tools, `brew install cmake`, then `cargo build --release --features metal`. The daemon is not wired up on macOS yet: the app says so and exits (ROADMAP M12).
 
 ### Linux (Debian/Ubuntu)
 
-`sudo apt install cmake clang libclang-dev libasound2-dev libvulkan-dev glslc`, then `cargo build --release --features vulkan`. The daemon is not wired up on Linux yet (ROADMAP M13, M14).
+`sudo apt install cmake clang libclang-dev libasound2-dev libfontconfig-dev libvulkan-dev glslc`, then `cargo build --release --features vulkan`. The daemon is not wired up on Linux yet (ROADMAP M13, M14).
 
 ## Test
 
@@ -56,9 +56,11 @@ cargo fmt --all --check                    # before finishing
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace              # everything, CPU whisper build (or cargo test --workspace)
 typos && cargo machete && cargo deny check # if installed; CI runs them
+sh scripts/changed-crates.sh               # prints a clippy and test line per package you touched
+bash scripts/release-test.sh               # the release rules, after a change to scripts/release.sh
 ```
 
-Pedantic clippy is on: fix the lint; an `#[allow]` needs a one-line reason.
+Pedantic clippy is on: fix the lint; an exception is `#[allow(lint, reason = "...")]`, and clippy rejects one without a reason. `unwrap`, `expect` and `panic!` are allowed in tests only.
 
 Tests leave no trace on disk: a temp folder is removed by a guard's `Drop` when the test ends, and fake model or recording files stay a few KB (never `set_len` to a real size).
 
@@ -72,12 +74,13 @@ Live tests touch the real desktop, so each is off unless its variable is `1`. Ru
 | `OXI_OVERLAY_TEST` | `overlay_live` | puts the overlay pill on screen for a moment |
 | `OXI_TRAY_TEST` | `tray_live` | adds and removes tray icons |
 | `OXI_DAEMON_TEST` | `daemon_smoke` | runs a copy of the real daemon: hook, tray icon, pipe |
+| `OXI_WINDOW_TEST` | settings `shell` | opens the real settings window |
 | `OXI_MIC_TEST` | `mic`, settings `page_audio` | opens the default microphone; audio is never written to disk |
 | `OXI_SHOTS_DIR` | draw, overlay, settings shots | a folder; when set, tests save PNG files of overlay states, tray icons and settings screens there for review |
 
 Live tests never use Ctrl+Win: the owner's dictation tool listens on it. Use F13 chords. Quit any other dictation tool before running them.
 
-Whisper regression (from ROADMAP M3): set `OXI_TINY_MODEL` to a downloaded `ggml-tiny.bin`, otherwise the test skips. Owner acceptance runs `OxiYapper bench <private dir>` locally; that data never enters the repo.
+Whisper tests: set `OXI_TINY_MODEL` to a downloaded `ggml-tiny.bin` and, for the transcription tests, `OXI_JFK_WAV` to whisper.cpp's `samples/jfk.wav`; without them they skip. Owner acceptance runs `OxiYapper bench <private dir>` locally; that data never enters the repo.
 
 The product and the executable are `OxiYapper`; the crates (`oxi-core`, `oxi-whisper`, `oxi-platform`, `oxi-settings`, the `oxi-yapper` package) stay lowercase because crates.io requires it.
 

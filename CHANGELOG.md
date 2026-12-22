@@ -23,6 +23,22 @@ All notable changes to OxiYapper are listed here. The format follows [Keep a Cha
 - Windows 10 and 11 (64-bit) only. Linux and macOS archives are no longer released and the CUDA build is dropped; they may return once there is a way to test them.
 - The README covers the wizard, Auto, updates, the two network uses (model download and update check) and the new download files.
 
+### Fixed
+
+- A typo in `config.toml` no longer deletes old recordings, puts dictations into Win+V or turns update checks back on: until the file reads again, no limit prunes the history and the updater keeps its last settings.
+- Editing, restoring or transcribing a recording again cannot lose the earlier text when the disk is full or the PC goes down in the middle.
+- An update waits for a running file transcription, Test comparison or model download instead of cutting it off.
+- Type mode stops when you switch to another window, so the rest of a long dictation does not land there; a paste follows the window that is in front at the moment of the paste.
+- Starting the settings a second time raises the open window; the two no longer push each other offline.
+- The player no longer waits for ever for the word times of a recording of two hours and more.
+- The app scan finds programs whose folder has a comma in its name.
+
+### Security
+
+- A DLL dropped beside the bare exe (in Downloads, say) is no longer loaded in place of the Windows one; the C++ runtime files are the one exception.
+- The start check of an update runs exactly the file whose SHA256 was checked.
+- Custom sounds refuse network paths written with mixed slashes.
+
 ## [0.1.0] - not released yet
 
 First public version. Windows 10 and 11 only; macOS and Linux builds compile but do not dictate yet.
@@ -42,5 +58,5 @@ First public version. Windows 10 and 11 only; macOS and Linux builds compile but
 - Write each dictation to a daily text or Markdown file.
 - Release workflow with SHA256SUMS and build provenance (see Unreleased for what it builds now).
 
-[Unreleased]: https://github.com/makarasty/OxiYapper/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/makarasty/OxiYapper/releases/tag/v0.1.0
+[Unreleased]: https://github.com/makarasty/OxiYapper/commits/main
+[0.1.0]: https://github.com/makarasty/OxiYapper/releases
