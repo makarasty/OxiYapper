@@ -10,6 +10,7 @@ ignore = []
 # "Unmaintained" fails only for our direct dependencies: transitive ones (pin-utils, ttf-parser, zbus_names,
 # zvariant via slint, 2026-11) are not ours to replace. Vulnerabilities still fail for the whole tree.
 unmaintained = "workspace"
+yanked = "deny"
 
 [licenses]
 confidence-threshold = 0.9

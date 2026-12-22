@@ -1,9 +1,15 @@
 version: 2
+# Weekly, one PR per ecosystem. `cooldown`: a release is offered only after a week in public, so a
+# hijacked version has time to be found and yanked; security updates ignore it.
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "build(deps)"
     groups:
       cargo:
         patterns: ["*"]
@@ -11,6 +17,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci(deps)"
     groups:
       actions:
         patterns: ["*"]

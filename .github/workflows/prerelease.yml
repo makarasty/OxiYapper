@@ -4,7 +4,8 @@ name: prerelease
 # every other pre-release and its tag are deleted; a stable release is never touched here
 # (release.yml replaces it). Contract: docs/RELEASING.md.
 on:
-  workflow_run:
+  # Safe here: the `version` job takes only pushes to this repository, never a fork's code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [ci]
     types: [completed]
     branches: [main]
